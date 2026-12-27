@@ -24,7 +24,7 @@
 //! geometry for owners is a separate publication (`virtual_geometry_host`).
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use engine_backend::scene::SharedScene;
@@ -114,6 +114,30 @@ struct Extents {
     max: [f32; 3],
 }
 
+/// On an entity a host made in the scene (its holders, its wants): dead once that host is (its
+/// renderer was dropped).
+pub(crate) struct HeldBy(Weak<()>);
+
+/// The entities of hosts that are gone: nothing else would ever let go of their meshes.
+fn abandoned_holders(world: &World) -> Vec<Entity> {
+    world
+        .query::<&HeldBy>()
+        .filter(|(_, held)| held.0.strong_count() == 0)
+        .map(|(entity, _)| entity)
+        .collect()
+}
+
+fn despawn_abandoned(scene: &SharedScene) {
+    let abandoned = abandoned_holders(&scene.read().world);
+    if abandoned.is_empty() {
+        return;
+    }
+    let mut scene = scene.write();
+    for holder in abandoned {
+        scene.world.despawn(holder);
+    }
+}
+
 /// The mesh a holder entity stands for.
 struct Holder {
     entity: Entity,
@@ -165,6 +189,8 @@ pub struct OwnedGeometryHost {
     /// When each unwanted holder was first seen unwanted ([`expire`]).
     idle: HashMap<u128, Instant>,
     table: Arc<Mutex<Table>>,
+    /// Lives as long as this host ([`HeldBy`]).
+    alive: Arc<()>,
     link: OwnedGeometryLink,
     clade: CladeSettings,
     /// The scene's [`CladeView`] the table was last laid out for.
@@ -411,6 +437,16 @@ impl OwnedGeometryHost {
             .any(|row| row.key == key && row.asset_slot != OWNED_GEOMETRY_NOT_READY)
     }
 
+    /// The clusters the plant of the mesh with `key` puts in the cull with all its placements in
+    /// view, at their coarsest; 0: not known.
+    pub(crate) fn plant_clusters(&self, key: u128) -> u32 {
+        let key = key_words(key);
+        let table = self.table.lock().unwrap_or_else(|p| p.into_inner());
+        let row = table.rows.iter().position(|row| row.key == key);
+        row.and_then(|row| table.composed.get(row))
+            .map_or(0, |plant| plant.placement_clusters)
+    }
+
     /// Whether an owner wants a mesh as a composed plant (a layer that draws Clades).
     pub fn wants_plants(&self) -> bool {
         self.holders
@@ -438,6 +474,7 @@ impl OwnedGeometryHost {
         runtime: &VgRuntime,
         clade: CladeSettings,
     ) {
+        despawn_abandoned(scene);
         let view = CladeView::of(&scene.read().world);
         if clade != self.clade || view != self.viewed {
             let rows_change = clade != self.clade || view.only != self.viewed.only;
@@ -496,6 +533,7 @@ impl OwnedGeometryHost {
                         mesh.virtual_geometry =
                             wants.iter().any(OwnedGeometryWant::wants_virtual_geometry);
                         world.insert(entity, mesh);
+                        world.insert(entity, HeldBy(Arc::downgrade(&self.alive)));
                         // Its plant, where an owner draws it as one, is made below with every other holder's.
                         self.holders.insert(
                             key,
@@ -1008,6 +1046,19 @@ mod tests {
             "past the grace: released"
         );
         assert!(idle.is_empty(), "a released holder's time goes with it");
+    }
+
+    #[test]
+    fn the_entities_of_a_host_that_is_gone_are_abandoned() {
+        let mut world = World::new();
+        let alive = Arc::new(());
+        let (kept, left) = (world.spawn(), world.spawn());
+        world.insert(kept, HeldBy(Arc::downgrade(&alive)));
+        let gone = Arc::new(());
+        world.insert(left, HeldBy(Arc::downgrade(&gone)));
+        assert!(abandoned_holders(&world).is_empty());
+        drop(gone);
+        assert_eq!(abandoned_holders(&world), [left]);
     }
 
     #[test]
