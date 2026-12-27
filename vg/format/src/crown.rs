@@ -62,6 +62,17 @@ mod tests {
     }
 
     #[test]
+    fn the_shade_lift_has_bits_of_its_own() {
+        use crate::composed::{SHADE_LIFT_MASK, SHADE_LIFT_SHIFT, shade_kept, shade_lift_flags};
+        let bits = SHADE_LIFT_MASK << SHADE_LIFT_SHIFT;
+        assert_eq!(bits & (TEMPORAL | BROAD | 0xffff_ff00), 0);
+        assert_eq!(shade_lift_flags(0.0), 0, "as cooked sets no bit");
+        assert_eq!(shade_kept(ON.flags() | dither_flags(4.0) | TEMPORAL), 1.0);
+        assert_eq!(shade_kept(shade_lift_flags(1.0) | ON.flags()), 0.0);
+        assert!((shade_kept(shade_lift_flags(0.5)) - 0.5).abs() < 0.01);
+    }
+
+    #[test]
     fn the_bits_leave_the_temporal_and_dither_bits_alone() {
         let flags = ON.flags();
         assert_eq!(flags & (TEMPORAL | 0xff00), 0);

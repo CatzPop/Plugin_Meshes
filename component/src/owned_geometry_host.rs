@@ -896,7 +896,8 @@ impl SceneDerivation for OwnedGeometryPublisher {
                     } else {
                         0
                     }
-                    | table.clade.crown.flags(),
+                    | table.clade.crown.flags()
+                    | helio_vg_format::composed::shade_lift_flags(table.clade.shade_lift),
                 forced_level: table.clade.force_level,
                 highlight: table.highlight,
             };

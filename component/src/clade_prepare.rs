@@ -165,8 +165,84 @@ fn stored_hand_over(
     composed.hand_over
 }
 
+/// The findings source of one authored source's match against its mesh.
+fn match_source(source: &Path) -> String {
+    format!(
+        "Clade source#{}",
+        source.to_string_lossy().replace('\\', "/")
+    )
+}
+
+/// The warning for an authored source that draws another plant than the mesh beside it (`differs`).
+fn match_findings(
+    name: &str,
+    source: &Path,
+    differs: Option<String>,
+) -> Vec<pulsar_findings::Finding> {
+    use pulsar_findings::{Category, Finding, Severity};
+    differs
+        .into_iter()
+        .map(|differs| {
+            Finding::new("clade-source-mesh", Category::Project, Severity::Warning, format!("The plant source of {name} does not match its mesh, so its Clade is another plant"))
+                .detail(format!(
+                    "{differs}. Up close the plant source is drawn, elsewhere the mesh, so the two look different. Export the mesh and the plant source from the same model, or delete the plant source so that one is derived from the mesh. Source: {}.",
+                    source.display()
+                ))
+                .subject(name.to_string())
+        })
+        .collect()
+}
+
+/// The check of the source `bytes` at `asset` against the mesh beside it: none without one. Once a session
+/// for a source and a mesh as they are.
+fn match_job(project: &Path, asset: &Path, bytes: &[u8]) -> Option<Job> {
+    let mesh = asset.with_extension("mesh");
+    let meta = engine_fs::virtual_fs::metadata(&mesh).ok()?;
+    let key = format!(
+        "clade-match:{:016x}:{:016x}:{}:{}",
+        helio_clade_format::fnv1a64(asset.to_string_lossy().as_bytes()),
+        helio_clade_format::fnv1a64(bytes),
+        meta.size,
+        meta.modified_nanos().unwrap_or(0)
+    );
+    let name = asset
+        .file_stem()
+        .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+    let (project, path, bytes) = (project.to_path_buf(), asset.to_path_buf(), bytes.to_vec());
+    let input = meta.size + bytes.len() as u64;
+    let touched = mesh.clone();
+    Some(
+        Job::new(key, format!("Check plant source: {name}"), move |_| {
+            let source =
+                PlantSource::decode(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+            // A check that cannot be made is logged: it never fails what waits for the plant.
+            match crate::clade_store::check_authored(&project, &source, &mesh) {
+                Ok(differs) => {
+                    if let Some(differs) = &differs {
+                        tracing::warn!(
+                            "clade: {} does not match its mesh: {differs}",
+                            path.display()
+                        );
+                    }
+                    pulsar_findings::publish(
+                        &match_source(&path),
+                        match_findings(&name, &path, differs),
+                    );
+                }
+                Err(error) => tracing::warn!(
+                    "clade: {} is not checked against its mesh ({error})",
+                    path.display()
+                ),
+            }
+            Ok(())
+        })
+        .touches(&touched)
+        .input_bytes(input),
+    )
+}
+
 /// What the file at `asset` of `project` needs: nothing unless it is an instanced plant source
-/// whose cooked Clade is missing or out of date.
+/// whose cooked Clade is missing or out of date, or has a mesh beside it to be checked against.
 pub fn jobs(_task: &TaskContext, project: &Path, asset: &Path) -> Result<Vec<Job>, String> {
     if asset.extension().and_then(|e| e.to_str()) != Some(EXTENSION) {
         return Ok(Vec::new());
@@ -195,9 +271,13 @@ pub fn jobs(_task: &TaskContext, project: &Path, asset: &Path) -> Result<Vec<Job
                 .extend(triangles.and_then(|triangles| budget_finding(&name, asset, triangles)));
             pulsar_findings::publish(&gate_source(asset), findings);
         }
-        return Ok(Vec::new());
+        return Ok(match_job(project, asset, &bytes).into_iter().collect());
     }
-    Ok(vec![cook_job(project, asset, bytes, false)?])
+    let check = match_job(project, asset, &bytes);
+    Ok([cook_job(project, asset, bytes, false)?]
+        .into_iter()
+        .chain(check)
+        .collect())
 }
 
 /// Cooks the plant source at `asset` again, current or not: what a person asks for in the Clade editor. The
