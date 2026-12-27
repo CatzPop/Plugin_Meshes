@@ -176,7 +176,7 @@ pub static IMPOSTORS: Group = Group {
             "Smooth Sharpness Changes",
             DRAWING,
             true,
-            "Blend between the sharp and the blurry version of a stand-in as it moves away. Off: a visible step in sharpness, for three fewer texture reads a pixel",
+            "Blend between the sharp and the blurry version of a stand-in as it moves away. Off: a visible step in sharpness, for two fewer texture reads a pixel",
         )),
         advanced(toggle(
             "skip_empty_tiles",
