@@ -247,7 +247,8 @@ impl PlantTable {
             return;
         }
         table.rows[row] = value;
-        table.named = table.named + usize::from(value != [[0; 4]; 2]) - usize::from(old != [[0; 4]; 2]);
+        table.named =
+            table.named + usize::from(value != [[0; 4]; 2]) - usize::from(old != [[0; 4]; 2]);
         table.dirty = Some(table.dirty.map_or((row, row + 1), |(from, to)| {
             (from.min(row), to.max(row + 1))
         }));
@@ -457,8 +458,14 @@ impl VirtualGeometryInstances {
             (VG_INSTANCE_COUNT_KEY, self.count.handle()),
             (LOD_SUPPRESSED_KEY, self.suppressed.handle()),
             (CLASSIC_SUPPRESSED_KEY, self.classic.handle()),
-            (helio_mesh_api::MESH_PLANT_LIST.key(), self.plant_list.handle()),
-            (helio_mesh_api::MESH_PLANT_COUNT.key(), self.plant_count.handle()),
+            (
+                helio_mesh_api::MESH_PLANT_LIST.key(),
+                self.plant_list.handle(),
+            ),
+            (
+                helio_mesh_api::MESH_PLANT_COUNT.key(),
+                self.plant_count.handle(),
+            ),
         ]
     }
 }
