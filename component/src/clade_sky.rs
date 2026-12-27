@@ -679,10 +679,11 @@ mod tests {
         assert!(one.blocks(from, direction, 3.0), "its front");
         let (from, direction) = up(-0.5);
         assert!(!one.blocks(from, direction, 3.0), "its back");
-        // No point is in a hole, and only what is left is area.
+        // No point is in a hole, and only what is left is area. The texture repeats, so half a
+        // texel at the far edge is the left one's again.
         assert_eq!(two.points.len(), POINTS);
         assert!(
-            two.points.iter().all(|(p, _)| p.x < 0.07),
+            two.points.iter().all(|(p, _)| p.x < 0.07 || p.x > 0.93),
             "{:?}",
             two.points
         );
