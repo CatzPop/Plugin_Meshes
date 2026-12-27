@@ -22,6 +22,7 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     p.components()
         .class::<StaticMeshComponent>(ClassSpec {
             streams: Some(meshes_component::streaming::static_mesh_reach),
+            as_loaded: Some(meshes_component::streaming::static_mesh_as_loaded),
             ..ClassSpec::default()
         })
         .class::<SkeletalMeshComponent>(ClassSpec::default())

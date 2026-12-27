@@ -1805,6 +1805,17 @@ fn apply_legacy_material_override(component: &mut StaticMeshComponent) {
 }
 
 impl StaticMeshComponent {
+    /// The material slots that binding the mesh `loaded` shows gives this one.
+    /// Nothing changes while `loaded` has no mesh yet.
+    pub(crate) fn take_slots_as_loaded(&mut self, loaded: &Self) {
+        if loaded.material_slot_metadata.is_empty() {
+            return;
+        }
+        self.material_slots =
+            reconcile_material_slots(&self.material_slots, &loaded.material_slot_metadata);
+        apply_legacy_material_override(self);
+    }
+
     /// A component showing the mesh asset at the project-relative `path`, as
     /// decoding `{"mesh_asset": path}` would give. Its geometry is bound once
     /// it is in a world and the world has loaded the mesh.
@@ -1987,6 +1998,27 @@ mod tests {
         assigned.slots[0].surface_override = Some(limestone);
         assigned.slots[0].material_asset = "materials/limestone.mat".into();
         assert_eq!(reconcile_material_slots(&assigned, &of_mesh), assigned);
+    }
+
+    /// For streaming: what binding did to the one in the world is done to the
+    /// level's, and what play assigned still differs.
+    #[test]
+    fn a_level_without_slots_is_what_loading_makes_of_it() {
+        let slots_of = |component: &StaticMeshComponent| component.material_slots.clone();
+        let level = StaticMeshComponent::default();
+        let mut loaded = StaticMeshComponent::default();
+        let same = |level: &StaticMeshComponent, loaded: &StaticMeshComponent| {
+            let mut level = level.clone();
+            level.take_slots_as_loaded(loaded);
+            slots_of(&level) == slots_of(loaded)
+        };
+        assert!(same(&level, &loaded), "nothing is loaded yet");
+        loaded.material_slot_metadata = vec![MeshMaterialSlot::default()];
+        loaded.take_slots_as_loaded(&loaded.clone());
+        assert_eq!(loaded.material_slots.slots.len(), 1);
+        assert!(same(&level, &loaded));
+        loaded.material_slots.slots[0].material_asset = "materials/limestone.mat".into();
+        assert!(!same(&level, &loaded), "play gave it a material");
     }
 
     #[test]
