@@ -644,7 +644,7 @@ status = "verified"
 [[pass]]
 crate = "helio-pass-vg"
 in_default_graph = false
-reads = ["materials", "static_objects", "vg_instances"]
+reads = ["materials", "mesh_plant_count", "mesh_plant_list", "owned_composed", "owned_composed_parts", "owned_geometry", "owned_geometry_sections", "owned_placements", "static_objects", "vg_instances"]
 owner = "helio-pass-vg"
 disposition = "keep: the kind's own, moved with it into its plugin (plugin-migration.md Phases B and C)"
 target_contract = "Phase C; plugin-migration.md"
@@ -971,3 +971,33 @@ disposition = "keep: independent cursors of the mesh instance sets (components, 
 target_contract = ".agents/MESH_INSTANCE_SETS.md"
 test = "plugins/vendor/meshes/component/src/instanced_mesh_host.rs (tests module)"
 status = "unverified"
+
+[[site]]
+pattern = "change-cursor"
+file = "plugins/vendor/meshes/component/src/plant_objects_host.rs"
+count = 2
+owner = "meshes_component::plant_objects_host"
+disposition = "keep: one cursor on StaticMeshComponent per renderer's host; a frame follows what that journal reports, and an overflowed cursor reads the components again"
+target_contract = "Phase 5; 04-state-notifications.md"
+test = "plugins/installed/tests/mesh_object_clade.rs (a_mesh_object_with_a_clade_draws_it_and_off_restores_the_mesh)"
+status = "verified"
+
+[[buffer]]
+key = "mesh_plant_list"
+producers = []
+consumers = ["helio-pass-vg", "meshes_component"]
+owner = "meshes plugin (virtual geometry instances; contract helio_mesh_api::MESH_PLANT_LIST)"
+disposition = "keep: the mesh objects drawn as composed plants this frame, one MeshPlantRow each, written by the VG instance derivation and read by the run"
+target_contract = "Phase 3; .agents/PLUGIN_SYSTEM.md"
+test = "plugins/installed/tests/mesh_object_clade.rs (a_mesh_object_with_a_clade_draws_it_and_off_restores_the_mesh)"
+status = "verified"
+
+[[buffer]]
+key = "mesh_plant_count"
+producers = []
+consumers = ["helio-pass-vg", "meshes_component"]
+owner = "meshes plugin (virtual geometry instances; contract helio_mesh_api::MESH_PLANT_COUNT)"
+disposition = "keep: how many rows of mesh_plant_list are live, written by the VG instance derivation and read by the run"
+target_contract = "Phase 3; .agents/PLUGIN_SYSTEM.md"
+test = "plugins/installed/tests/mesh_object_clade.rs (a_mesh_object_with_a_clade_draws_it_and_off_restores_the_mesh)"
+status = "verified"

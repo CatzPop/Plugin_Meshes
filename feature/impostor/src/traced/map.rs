@@ -358,6 +358,11 @@ impl RenderPass for CoarseSunPass {
         ports.publish_buffer(self.ports.map, &self.map);
     }
 
+    /// Its programs are made off the frame.
+    fn needs_frame(&self) -> bool {
+        self.kit.compiling()
+    }
+
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         let ports = self.ports;
         // No reader this frame: nothing to keep current.

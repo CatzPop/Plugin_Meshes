@@ -912,6 +912,11 @@ impl RenderPass for TraceGridPass {
         }
     }
 
+    /// Its programs are made off the frame.
+    fn needs_frame(&self) -> bool {
+        self.builder.compiling()
+    }
+
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         self.listed = None;
         let ports = self.ports;
@@ -1374,6 +1379,11 @@ impl RenderPass for TracePass {
         }
     }
 
+    /// Its programs are made off the frame.
+    fn needs_frame(&self) -> bool {
+        self.kit.compiling()
+    }
+
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         self.published = false;
         self.shown = None;
@@ -1810,6 +1820,11 @@ impl RenderPass for TraceDebugPass {
 
     fn debug_view_category(&self, _debug_mode: u32) -> &'static str {
         helio_mesh_api::IMPOSTOR_DEBUG_CATEGORY
+    }
+
+    /// Its programs are made off the frame.
+    fn needs_frame(&self) -> bool {
+        self.kit.compiling()
     }
 
     fn prepare(&mut self, ctx: &helio_core::PrepareContext) -> HelioResult<()> {

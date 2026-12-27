@@ -48,6 +48,23 @@ pub const TEMPORAL: u32 = 1;
 
 /// [`ComposedHeader::flags`]: the dither factor in sixteenths starts at this bit (8 bits; 0: off).
 pub const DITHER_SHIFT: u32 = 8;
+/// [`ComposedHeader::flags`]: how much of the baked shade is lifted again starts at this bit (6 bits,
+/// 1/63; 0: the shade as cooked). WGSL `VG_COMPOSED_SHADE_LIFT_SHIFT`.
+pub const SHADE_LIFT_SHIFT: u32 = 2;
+/// The bits of the lift after the shift.
+pub const SHADE_LIFT_MASK: u32 = 0x3f;
+
+/// The header bits that lift `lift` (0..1) of the indirect light a plant hides from its own leaves and bark
+/// (`helio_mesh_api::pack_crown_sky`).
+pub fn shade_lift_flags(lift: f32) -> u32 {
+    ((lift.clamp(0.0, 1.0) * SHADE_LIFT_MASK as f32).round() as u32) << SHADE_LIFT_SHIFT
+}
+
+/// The share of the baked shade that [`ComposedHeader::flags`] leave: 1 as cooked, 0 none.
+pub fn shade_kept(flags: u32) -> f32 {
+    1.0 - ((flags >> SHADE_LIFT_SHIFT) & SHADE_LIFT_MASK) as f32 / SHADE_LIFT_MASK as f32
+}
+
 /// A keep word ([`part_keep`]) whose part keeps every pixel.
 pub const KEEP_ALL: u32 = u32::MAX;
 /// The whole of a pixel in a keep word's level (`helio_mesh_api::DISSOLVE_ONE`).
