@@ -606,7 +606,7 @@ mod tests {
     }
 
     fn sky_of(proto: &Proto, placements: &[ComposedPlacement], radius: f32) -> PlantSky {
-        plant_sky(&[whole(proto)], placements, ([0.0; 3], radius))
+        plant_sky(&[uncut(proto)], placements, ([0.0; 3], radius))
     }
 
     /// The hidden share a plane gives at a point.
@@ -615,7 +615,7 @@ mod tests {
     }
 
     /// A prototype without cut-outs.
-    fn whole(proto: &Proto) -> SkyPrototype<'static> {
+    fn uncut(proto: &Proto) -> SkyPrototype<'static> {
         SkyPrototype::new(proto, &[], &[])
     }
 
@@ -673,7 +673,7 @@ mod tests {
         }
         for (from, direction) in [down(0.5), up(0.5)] {
             assert!(!two.blocks(from, direction, 3.0), "the hole lets it by");
-            assert!(whole(&proto).blocks(from, direction, 3.0));
+            assert!(uncut(&proto).blocks(from, direction, 3.0));
         }
         let (from, direction) = down(-0.5);
         assert!(one.blocks(from, direction, 3.0), "its front");
@@ -710,7 +710,7 @@ mod tests {
         };
         let placements = [placement(0, 0.0, 0.15), placement(1, 0.3, 2.9)];
         let hidden = |lid_masks: &[Option<Cutout>]| {
-            let prototypes = [whole(&under), SkyPrototype::new(&lid, lid_masks, &[true])];
+            let prototypes = [uncut(&under), SkyPrototype::new(&lid, lid_masks, &[true])];
             let sky = plant_sky(&prototypes, &placements, ([0.0; 3], 3.0));
             helio_mesh_api::unpack_crown_sky(sky.placements[0]).0
         };
@@ -731,11 +731,11 @@ mod tests {
             sphere: [0.0, 3.0, 0.0, 0.08],
             ..Default::default()
         };
-        let sky = plant_sky(&[whole(&one)], &[placement], ([0.0, 3.0, 0.0], 0.08));
+        let sky = plant_sky(&[uncut(&one)], &[placement], ([0.0, 3.0, 0.0], 0.08));
         assert_eq!(sky.placements, [0]);
         assert!(sky.plant.iter().all(|x| x.abs() < 1e-3), "{:?}", sky.plant);
         // Nothing to measure: open.
-        let none = plant_sky(&[whole(&Proto::default())], &[placement], ([0.0; 3], 1.0));
+        let none = plant_sky(&[uncut(&Proto::default())], &[placement], ([0.0; 3], 1.0));
         assert_eq!((none.placements, none.plant), (vec![0], [0.0; 4]));
     }
 
@@ -790,7 +790,7 @@ mod tests {
             }
         }
         let whole = expanded(&branch, &placements).0;
-        let prototypes = [whole(&branch)];
+        let prototypes = [uncut(&branch)];
         let crown = Crown::new(
             placements
                 .iter()
@@ -860,7 +860,7 @@ mod tests {
             .map(|(p, &word)| crown_sky_plane(word, p.sphere, &p.transform))
             .collect();
         let (whole, faces) = expanded(&branch, &placements);
-        let prototypes = [whole(&branch)];
+        let prototypes = [uncut(&branch)];
         let mut numbers = Numbers(23);
         let (mut count, mut baked, mut near, mut proxy, mut squares) =
             (0usize, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
