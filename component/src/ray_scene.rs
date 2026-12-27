@@ -258,11 +258,53 @@ enum Source {
     Mesh {
         vertices: VarLenHandle,
         first_index: u32,
+        index_count: u32,
         revisions: (u64, u64),
     },
     /// A skinned instance's vertices in the skin cache (by its entity), its
     /// indices in the mesh pool from `first_index`.
     Skinned { first_index: u32 },
+}
+
+/// A deforming mesh BLAS's own copy of its indices. A refit must read them
+/// from the buffer and offset its last build read them from (wgpu builds anew
+/// otherwise), and the pool does not keep them there: SceneDB writes a
+/// rewritten mesh to new ranges, as the uploaded handles still name the old.
+struct OwnIndices {
+    /// The content hash of the indices copied.
+    topology: u64,
+    buffer: wgpu::Buffer,
+}
+
+impl OwnIndices {
+    /// The buffer of `kept` holding the `count` indices of hash `topology`,
+    /// copied from `pool` at `first_index` into a new one if it holds others.
+    fn current(
+        kept: &mut Option<Self>,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        pool: &wgpu::Buffer,
+        first_index: u32,
+        count: u32,
+        topology: u64,
+    ) -> wgpu::Buffer {
+        if let Some(own) = kept.as_ref().filter(|own| own.topology == topology) {
+            return own.buffer.clone();
+        }
+        let size = u64::from(count) * 4;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("deforming BLAS indices"),
+            size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::BLAS_INPUT,
+            mapped_at_creation: false,
+        });
+        encoder.copy_buffer_to_buffer(pool, u64::from(first_index) * 4, &buffer, 0, size);
+        *kept = Some(Self {
+            topology,
+            buffer: buffer.clone(),
+        });
+        buffer
+    }
 }
 
 struct Blas {
@@ -283,6 +325,8 @@ struct Blas {
     /// A deforming mesh's BLAS whose vertices changed since it was built: it
     /// stays traced as it was until its refit (or rebuild) is recorded.
     refit_due: bool,
+    /// A deforming mesh's BLAS's indices, from its first build on.
+    own_indices: Option<OwnIndices>,
     /// What its micromaps are made from, when it has cut-outs.
     cut_outs: Option<Arc<CutOutMesh>>,
 }
@@ -1493,6 +1537,7 @@ impl WorldRayScene {
                             revision: 0,
                             waited: 0,
                             refit_due: false,
+                            own_indices: None,
                             cut_outs: traced.cut_outs.clone(),
                         })
                     }
@@ -1542,6 +1587,7 @@ impl WorldRayScene {
                 revision: 0,
                 waited: 0,
                 refit_due: false,
+                own_indices: None,
                 cut_outs: None,
             },
         );
@@ -2129,6 +2175,7 @@ impl WorldRayScene {
             Source::Mesh {
                 vertices,
                 first_index: indices.offset,
+                index_count: indices.count,
                 revisions,
             },
             sections
@@ -2289,7 +2336,39 @@ impl WorldRayScene {
                     (sections, helio_core::Movability::Dynamic)
                 }
             };
-            let result = match (&key, blas.source) {
+            // A deforming mesh is built from indices that stay put, so that
+            // a change of its positions alone is a refit.
+            let (source, own_indices) = match (&key, blas.source, &index_pool) {
+                (
+                    BlasKey::Deforming { .. },
+                    Source::Mesh {
+                        vertices,
+                        first_index,
+                        index_count,
+                        revisions,
+                    },
+                    Some(pool),
+                ) => {
+                    let own = OwnIndices::current(
+                        &mut blas.own_indices,
+                        &self.device,
+                        encoder,
+                        &pool.buffer,
+                        first_index,
+                        index_count,
+                        revisions.1,
+                    );
+                    let source = Source::Mesh {
+                        vertices,
+                        first_index: 0,
+                        index_count,
+                        revisions,
+                    };
+                    (source, Some(own))
+                }
+                (_, source, _) => (source, None),
+            };
+            let result = match (&key, source) {
                 (
                     BlasKey::Mesh { .. } | BlasKey::Deforming { .. },
                     source @ Source::Mesh { .. },
@@ -2298,7 +2377,7 @@ impl WorldRayScene {
                         let segments = mesh_segments(
                             source,
                             &vertex_pool.buffer,
-                            &index_pool.buffer,
+                            own_indices.as_ref().unwrap_or(&index_pool.buffer),
                             sections,
                         );
                         match key.shared() {
@@ -3555,6 +3634,7 @@ fn mesh_segments<'a>(
         vertices: range,
         first_index,
         revisions: (positions_revision, topology_revision),
+        ..
     } = source
     else {
         return Vec::new();
@@ -3717,6 +3797,7 @@ mod culling_tests {
             revision: 0,
             waited: 0,
             refit_due: false,
+            own_indices: None,
             cut_outs: None,
         }
     }
