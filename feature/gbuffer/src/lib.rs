@@ -758,16 +758,23 @@ impl RenderPass for GBufferPass {
             // the portal chains (with the chains' group).
             let (instances_buffer, compacted_indices, indirect, segments, occurrence_group) =
                 if let Some(list) = source {
+                    // The feedback draws this run's part of the source's instances.
+                    let indirect = self
+                        .io
+                        .classic_feedback
+                        .and_then(|port| ctx.try_value(port))
+                        .and_then(|draws| draws.sliced(&list.indirect))
+                        .unwrap_or_else(|| list.indirect.clone());
                     let segments = helio_mesh_api::DrawSegments {
-                        indirect: list.indirect.clone(),
+                        indirect: indirect.clone(),
                         counts: None,
                         segments: list.segments.clone(),
-                        table: list.indirect.clone(),
+                        table: indirect.clone(),
                     };
                     (
                         list.instances.clone(),
                         list.visible.clone(),
-                        list.indirect.clone(),
+                        indirect,
                         segments,
                         None,
                     )

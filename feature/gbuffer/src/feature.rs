@@ -6,7 +6,9 @@
 use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
 use helio_frame_api::{FrameNode, Phase, Slot};
 
-use crate::feedback_draws::{FeedbackDrawsPass, FeedbackDrawsPorts};
+use crate::feedback_draws::{
+    ClassicFeedbackDrawsPass, ClassicFeedbackDrawsPorts, FeedbackDrawsPass, FeedbackDrawsPorts,
+};
 use crate::selection::{SelectionMaskPorts, SelectionSelectPorts};
 use crate::{GBufferDrawPorts, GBufferPass, BATCH, CLASSIC, OCCURRENCES};
 
@@ -161,7 +163,7 @@ impl Feature for GBufferDrawers {
                 "gbuffer_classic_sources_feedback",
                 "Feedback: GBuffer Offered Instances",
                 "Passes: Feedback",
-                "The offered instances again at a fraction of the resolution, noting the textures they read where they are visible. A member only while an offered source is live.",
+                "The offered instances again at a fraction of the resolution, a part of them each frame, noting the textures they read where they are visible. A member only while an offered source is live.",
                 |build| {
                     let layout = feedback_layout(build.env);
                     if !layout.enabled {
@@ -172,14 +174,19 @@ impl Feature for GBufferDrawers {
                         .with_feedback_layout(layout)
                         .with_specular_aa(specular_aa(build.env))
                         .with_view(helio_frame_api::view::view_of(build.env))
-                        .classic_sources(sources);
+                        .classic_sources(sources.clone());
                     if let Some(templates) = build.env.setting::<helio_mats::MaterialTemplates>() {
                         pass = pass.with_template_registry(templates.opaque.clone());
                     }
+                    build.graph.add_pass(Box::new(ClassicFeedbackDrawsPass::new(
+                        build.env.device,
+                        sources,
+                    )));
                     build.graph.add_pass(Box::new(pass));
                     Ok(())
                 },
             )
+            .with_ports::<ClassicFeedbackDrawsPorts>()
             .with_ports::<GBufferDrawPorts<CLASSIC, true>>()
             .in_slot(Slot::Feedback, 5),
         );
