@@ -205,6 +205,16 @@ pub fn virtual_geometry_runtime(
         .map(|part| part.virtual_geometry_runtime())
 }
 
+/// How many of `renderer`'s mesh objects draw as composed plants (`clade.mesh_objects`). Tests
+/// and tools.
+pub fn mesh_plants_named(
+    renderer: &engine_backend::subsystems::render::helio_renderer::HelioRenderer,
+) -> usize {
+    renderer
+        .host_part::<MeshesHostPart>()
+        .map_or(0, |part| part.plants.table().named())
+}
+
 /// `renderer`'s impostor atlases, once it is built.
 pub fn impostor_runtime(
     renderer: &engine_backend::subsystems::render::helio_renderer::HelioRenderer,
@@ -393,7 +403,11 @@ impl RenderHostPart for MeshesHostPart {
         }
         {
             profiling::profile_scope!("plant_objects.sync");
-            self.plants.sync(scene, clade.enabled && clade.mesh_objects);
+            self.plants.sync(
+                scene,
+                clade.enabled && clade.mesh_objects,
+                &self.owned_geometry,
+            );
         }
         {
             profiling::profile_scope!("instanced_meshes.sync");

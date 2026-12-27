@@ -42,7 +42,7 @@ use pulsar_scenedb::{Entity, World};
 
 use crate::clade_settings::CladeSettings;
 use crate::clade_view::CladeView;
-use crate::components::{MeshAssetPath, StaticMeshComponent, StaticMeshDraw};
+use crate::components::{MeshAssetPath, StaticMeshComponent, StaticMeshDraw, key_words};
 use crate::mesh_materials::MeshMaterials;
 use crate::owned_composed_host::ComposedHolder;
 use crate::virtual_geometry_instances::Output;
@@ -397,6 +397,18 @@ impl OwnedGeometryHost {
             }
         }
         wanted
+    }
+
+    /// Whether this renderer's table has the composed plant of the mesh with `key` resident. A
+    /// want's `plant_ready` says it for whichever of the scene's renderers laid its table out
+    /// last.
+    pub(crate) fn plant_drawn(&self, key: u128) -> bool {
+        let key = key_words(key);
+        let table = self.table.lock().unwrap_or_else(|p| p.into_inner());
+        table
+            .rows
+            .iter()
+            .any(|row| row.key == key && row.asset_slot != OWNED_GEOMETRY_NOT_READY)
     }
 
     /// Whether an owner wants a mesh as a composed plant (a layer that draws Clades).
@@ -870,6 +882,19 @@ impl SceneDerivation for OwnedGeometryPublisher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plant_is_drawn_only_from_a_row_with_a_resident_asset() {
+        let host = OwnedGeometryHost::new();
+        let (resident, loading) = (1u128 << 90 | 5, 1u128 << 90 | 6);
+        host.table.lock().unwrap_or_else(|p| p.into_inner()).rows = vec![
+            OwnedGeometryRow::new(resident, 3, 0, 1, 1.0),
+            OwnedGeometryRow::new(loading, OWNED_GEOMETRY_NOT_READY, 1, 1, 1.0),
+        ];
+        assert!(host.plant_drawn(resident));
+        assert!(!host.plant_drawn(loading));
+        assert!(!host.plant_drawn(7), "a mesh without a row");
+    }
 
     /// The composed part table binds at the shaders' smallest size (`VgComposedTable`: a header and
     /// one part row) before any plant is laid out. With Clade on and the project's virtual geometry
