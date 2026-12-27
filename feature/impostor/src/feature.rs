@@ -10,6 +10,7 @@ use crate::pass::{
 };
 use crate::settings::{
     ImpostorDrawDistance, ImpostorFarHexagon, ImpostorFarQuads, ImpostorNearHull,
+    ImpostorTracedCoverageOnce,
 };
 use crate::shadow::ImpostorShadowCaster;
 use crate::traced::{
@@ -47,6 +48,12 @@ fn far_hexagon_of(env: &helio_feature_api::BuildEnv<'_>) -> bool {
 /// Whether the graph's near proxies are the atlases' near hulls.
 fn near_hull_of(env: &helio_feature_api::BuildEnv<'_>) -> bool {
     env.setting::<ImpostorNearHull>().is_some_and(|h| h.0)
+}
+
+/// Whether the graph's traced rays take a crown's coverage once.
+fn coverage_once_of(env: &helio_feature_api::BuildEnv<'_>) -> bool {
+    env.setting::<ImpostorTracedCoverageOnce>()
+        .is_some_and(|o| o.0)
 }
 
 /// The graph's impostor draw distance (none without one).
@@ -325,9 +332,10 @@ fn register_traced(registrar: &mut FeatureRegistrar<'_>) {
                 if !helio_frame_api::view::view_of(build.env).is_primary() {
                     if runtime.traced_shadows() && runtime.traced_in_captures() && traces(build.env)
                     {
-                        build
-                            .graph
-                            .add_pass(Box::new(TracePass::for_capture(runtime, traced)));
+                        let once = coverage_once_of(build.env);
+                        build.graph.add_pass(Box::new(
+                            TracePass::for_capture(runtime, traced).coverage_once(once),
+                        ));
                     }
                     return Ok(());
                 }
@@ -340,9 +348,10 @@ fn register_traced(registrar: &mut FeatureRegistrar<'_>) {
                 if !history::request(build, history::Need::Pixels)? {
                     return Ok(());
                 }
-                build
-                    .graph
-                    .add_pass(Box::new(TracePass::new(runtime, traced)));
+                let once = coverage_once_of(build.env);
+                build.graph.add_pass(Box::new(
+                    TracePass::new(runtime, traced).coverage_once(once),
+                ));
                 Ok(())
             },
         )
@@ -363,13 +372,11 @@ fn register_traced(registrar: &mut FeatureRegistrar<'_>) {
                     return Ok(());
                 };
                 let traced = build.env.shared(TracedShared::default).0.clone();
-                build.graph.add_pass(Box::new(CoarseSunPass::new(
-                    build.env.device,
-                    runtime,
-                    traced,
-                    side,
-                    reach,
-                )));
+                let once = coverage_once_of(build.env);
+                build.graph.add_pass(Box::new(
+                    CoarseSunPass::new(build.env.device, runtime, traced, side, reach)
+                        .coverage_once(once),
+                ));
                 Ok(())
             },
         )
@@ -438,6 +445,9 @@ pub fn with_impostors(
         .insert(crate::settings::ImpostorShadowEarlyDepth(
             settings.shadow_early_depth,
         ));
+    config
+        .features
+        .insert(ImpostorTracedCoverageOnce(settings.traced_coverage_once));
     config.features.insert(settings.compute);
     config.features.insert(runtime.clone());
     config

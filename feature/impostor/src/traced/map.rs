@@ -78,6 +78,12 @@ pub struct CoarseSunBuilder {
 
 impl CoarseSunBuilder {
     pub fn new(device: &wgpu::Device) -> Self {
+        Self::with_coverage_once(device, false)
+    }
+
+    /// [`Self::new`], taking a crown's coverage once if `coverage_once`
+    /// (`impostors.traced_coverage_once`).
+    pub fn with_coverage_once(device: &wgpu::Device, coverage_once: bool) -> Self {
         use Bind::{Read, Uniform, Write};
         let core_layout = core_layout(device);
         let map_layout = layout(
@@ -92,8 +98,15 @@ impl CoarseSunBuilder {
             source.as_str(),
             &traced_snippets(),
         );
-        let [decide, build] = ["decide", "build"]
-            .map(|entry| compute(device, &module, &[&core_layout, &map_layout], entry));
+        let [decide, build] = ["decide", "build"].map(|entry| {
+            compute(
+                device,
+                &module,
+                &[&core_layout, &map_layout],
+                entry,
+                &march_constants(coverage_once),
+            )
+        });
         let storage = wgpu::BufferUsages::STORAGE;
         Self {
             core_layout,
@@ -295,6 +308,8 @@ pub struct CoarseSunPass {
     map: wgpu::Buffer,
     side: u32,
     reach: f32,
+    /// One coverage decision a crown (`impostors.traced_coverage_once`).
+    coverage_once: bool,
 }
 
 impl CoarseSunPass {
@@ -317,7 +332,15 @@ impl CoarseSunPass {
             map,
             side,
             reach,
+            coverage_once: false,
         }
+    }
+
+    /// Whether a ray takes a crown's coverage once
+    /// (`impostors.traced_coverage_once`).
+    pub fn coverage_once(mut self, once: bool) -> Self {
+        self.coverage_once = once;
+        self
     }
 }
 
@@ -342,11 +365,12 @@ impl RenderPass for CoarseSunPass {
             return Ok(());
         }
         let device = ctx.device;
+        let once = self.coverage_once;
         let kit = self.kit.poll(
             device,
             "Compile coarse sun map",
             WITHOUT_MAP,
-            CoarseSunBuilder::new,
+            move |device| CoarseSunBuilder::with_coverage_once(device, once),
         );
         let draws = ctx.try_value(ports.draws);
         let grid = ports.grid.map(|port| ctx.try_buffer(port));
