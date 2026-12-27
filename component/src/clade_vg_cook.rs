@@ -283,6 +283,7 @@ pub fn cook(plant: &Clade) -> Result<(ComposedPlant, HierarchyReport), String> {
     let materials: Vec<Material> =
         helio_clade_build::source::from_mesh::gate_materials(&plant.materials);
     let masks = helio_clade_build::picture::Cutout::of(&materials);
+    let two_sided: Vec<bool> = plant.materials.iter().map(|m| m.two_sided).collect();
     let foliage: Vec<bool> = plant
         .materials
         .iter()
@@ -546,7 +547,7 @@ pub fn cook(plant: &Clade) -> Result<(ComposedPlant, HierarchyReport), String> {
             root_error: asset.root_error,
         });
         bounds.push((sphere, asset.root_error));
-        skies.push(SkyPrototype::new(&full));
+        skies.push(SkyPrototype::new(&full, &masks, &two_sided));
         prototypes.push(PrototypeAsset {
             content,
             vgeo: asset.vgeo,
