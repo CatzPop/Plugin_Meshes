@@ -113,6 +113,7 @@ pub mod owned_composed_host;
 #[cfg(feature = "gpu")]
 pub mod owned_geometry_host;
 /// Mesh objects drawn as composed plants.
+#[cfg(feature = "gpu")]
 pub mod plant_objects_host;
 #[cfg(feature = "gpu")]
 pub mod ray_scene;

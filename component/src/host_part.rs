@@ -86,6 +86,8 @@ pub struct MeshesHostPart {
     /// The share of the display's resolution the renderer's frames have, as it was last seen:
     /// what the Clade sizes are converted by.
     render_scale: f32,
+    /// Where the camera was at the last published frame (world space).
+    eye: glam::DVec3,
     /// What the Problems panel says about the settings.
     findings: crate::settings_findings::SettingsFindings,
     /// Virtual geometry's loaded detail beside its limit.
@@ -133,6 +135,7 @@ impl MeshesHostPart {
             plants: Default::default(),
             settings_override: None,
             render_scale: 1.0,
+            eye: glam::DVec3::ZERO,
             findings: Default::default(),
             detail: Default::default(),
             lod_findings: Default::default(),
@@ -203,6 +206,16 @@ pub fn virtual_geometry_runtime(
     renderer
         .host_part::<MeshesHostPart>()
         .map(|part| part.virtual_geometry_runtime())
+}
+
+/// How many of `renderer`'s mesh objects draw as composed plants (`clade.mesh_objects`). Tests
+/// and tools.
+pub fn mesh_plants_named(
+    renderer: &engine_backend::subsystems::render::helio_renderer::HelioRenderer,
+) -> usize {
+    renderer
+        .host_part::<MeshesHostPart>()
+        .map_or(0, |part| part.plants.table().named())
 }
 
 /// `renderer`'s impostor atlases, once it is built.
@@ -393,7 +406,17 @@ impl RenderHostPart for MeshesHostPart {
         }
         {
             profiling::profile_scope!("plant_objects.sync");
-            self.plants.sync(scene, clade.enabled && clade.mesh_objects);
+            // Half of what one cluster bin of the run holds, as for stored plants: the rest is
+            // left for detail, so the cut can always come back under it.
+            let capacity =
+                helio_pass_vg::run_cluster_capacity(&self.virtual_geometry.runtime().settings());
+            self.plants.sync(
+                scene,
+                clade.enabled && clade.mesh_objects,
+                &self.owned_geometry,
+                capacity / 2,
+                self.eye,
+            );
         }
         {
             profiling::profile_scope!("instanced_meshes.sync");
@@ -429,6 +452,9 @@ impl RenderHostPart for MeshesHostPart {
         camera: Option<&helio::Camera>,
     ) {
         self.render_scale = renderer.render_scale();
+        if let Some(camera) = camera {
+            self.eye = camera.eye;
+        }
         if self.instanced.takes_rebuild() | self.plants.takes_rebuild() {
             renderer.request_graph_rebuild();
         }

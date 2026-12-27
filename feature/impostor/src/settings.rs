@@ -176,7 +176,7 @@ pub static IMPOSTORS: Group = Group {
             "Smooth Sharpness Changes",
             DRAWING,
             true,
-            "Blend between the sharp and the blurry version of a stand-in as it moves away. Off: a visible step in sharpness, for three fewer texture reads a pixel",
+            "Blend between the sharp and the blurry version of a stand-in as it moves away. Off: a visible step in sharpness, for two fewer texture reads a pixel",
         )),
         advanced(toggle(
             "skip_empty_tiles",
@@ -399,6 +399,13 @@ pub static IMPOSTORS: Group = Group {
             "Find the sun's shadow of distant trees per pixel instead of drawing them into shadow maps: crowns shade each other in detail and nothing is redrawn as you move. Fog and other effects that read the shadow maps no longer see those trees. Off: softer, coarser forest shadows",
         )),
         advanced(only_when("traced_shadows", "true", toggle(
+            "traced_coverage_once",
+            "Count Each Crown Once",
+            SHADOWS,
+            false,
+            "Let a traced shadow ray take a tree crown's coverage once instead of at every layer of its depth. On: more sun reaches the ground through crowns and onto neighbouring trees, close to what tracing the leaves gives; shade inside a crown has less depth",
+        ))),
+        advanced(only_when("traced_shadows", "true", toggle(
             "traced_shadows_in_reflections",
             "Traced Shadows in Reflections",
             SHADOWS,
@@ -598,6 +605,8 @@ pub struct ImpostorSettings {
     /// Bytes of atlas texels uploaded a frame; 0: all at once.
     pub atlas_upload_bytes: u64,
     pub traced_shadows: bool,
+    /// A traced ray takes a crown's coverage once.
+    pub traced_coverage_once: bool,
     pub traced_shadow_block: u32,
     /// Captures (reflections) trace too.
     pub traced_shadows_in_reflections: bool,
@@ -677,6 +686,7 @@ impl ImpostorSettings {
             count_pixels: settings.bool("count_pixels"),
             atlas_upload_bytes: (whole("atlas_upload_mb") as u64) << 20,
             traced_shadows: settings.bool("traced_shadows"),
+            traced_coverage_once: settings.bool("traced_coverage_once"),
             traced_shadow_block: settings.number("traced_shadow_block").max(1.0) as u32,
             traced_shadows_in_reflections: settings.bool("traced_shadows_in_reflections"),
             fog_shadows: settings.bool("fog_shadows"),
@@ -700,6 +710,11 @@ impl ImpostorSettings {
         }
     }
 }
+
+/// Whether a traced shadow ray takes a crown's coverage once
+/// (`impostors.traced_coverage_once`), a graph setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImpostorTracedCoverageOnce(pub bool);
 
 /// The impostor cull's view range ([`ImpostorSettings::draw_distance`]), a
 /// graph setting like the switch.
@@ -773,6 +788,7 @@ mod tests {
         assert!(!s.count_pixels);
         assert_eq!(s.atlas_upload_bytes, 4 << 20);
         assert!(s.traced_shadows);
+        assert!(!s.traced_coverage_once);
         assert!(!s.traced_shadows_in_reflections);
         assert!(!s.fog_shadows);
         assert_eq!(s.fog_shadow_resolution, 512);
@@ -844,6 +860,7 @@ mod tests {
             ("atlas_compression", Value::Bool(false)),
             ("cast_shadows", Value::Bool(false)),
             ("traced_shadows", Value::Bool(false)),
+            ("traced_coverage_once", Value::Bool(true)),
             ("traced_shadow_block", Value::Number(2.0)),
             ("traced_shadows_in_reflections", Value::Bool(true)),
             ("traced_shadow_first_cascade", Value::Number(0.0)),
@@ -984,6 +1001,7 @@ mod tests {
             "compute_max_per_tile",
             "shadow_early_depth",
             "traced_shadows",
+            "traced_coverage_once",
             "traced_shadows_in_reflections",
             "fog_shadows",
             "fog_shadow_resolution",
