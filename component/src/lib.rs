@@ -110,8 +110,6 @@ pub mod mesh_tiling;
 #[cfg(feature = "prepare")]
 mod old_mesh_files;
 #[cfg(feature = "gpu")]
-mod set_shadow_proxy;
-#[cfg(feature = "gpu")]
 pub mod owned_composed_host;
 #[cfg(feature = "gpu")]
 pub mod owned_geometry_host;
@@ -124,6 +122,8 @@ mod ray_standins;
 #[cfg(feature = "gpu")]
 mod ray_table;
 pub mod records;
+#[cfg(feature = "gpu")]
+mod set_shadow_proxy;
 #[cfg(feature = "gpu")]
 mod settings_findings;
 #[cfg(feature = "gpu")]
