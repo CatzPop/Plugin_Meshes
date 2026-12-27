@@ -24,7 +24,9 @@
 //! a USD imported as a plant writes beside its `.mesh` ([`crate::import`], "Plant"): the meshes the
 //! file instances, each as one prototype, placed where the file draws them.
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use asset_preparation::{Job, TaskContext};
 use helio_clade_build::cook::{COOK_REVISION, CookOptions, OPTIONS_HASH, cook_layered};
@@ -173,6 +175,21 @@ fn match_source(source: &Path) -> String {
     )
 }
 
+/// The key of the match last checked for each source. The preparation queue
+/// remembers only jobs that failed, and [`jobs`] is asked on every use of a
+/// plant, so without this each use decoded the mesh again.
+static CHECKED: Mutex<BTreeMap<PathBuf, String>> = Mutex::new(BTreeMap::new());
+
+fn checked() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, String>> {
+    CHECKED.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// Drop what was found for the source at `asset`: there is nothing to check it against.
+fn forget_match(asset: &Path) {
+    checked().remove(asset);
+    pulsar_findings::publish(&match_source(asset), Vec::new());
+}
+
 /// The warning for an authored source that draws another plant than the mesh beside it (`differs`).
 fn match_findings(
     name: &str,
@@ -193,11 +210,14 @@ fn match_findings(
         .collect()
 }
 
-/// The check of the source `bytes` at `asset` against the mesh beside it: none without one. Once a session
-/// for a source and a mesh as they are.
+/// The check of the source `bytes` at `asset` against the mesh beside it: none without one, and none
+/// while the source and the mesh are as they were last checked.
 fn match_job(project: &Path, asset: &Path, bytes: &[u8]) -> Option<Job> {
     let mesh = asset.with_extension("mesh");
-    let meta = engine_fs::virtual_fs::metadata(&mesh).ok()?;
+    let Ok(meta) = engine_fs::virtual_fs::metadata(&mesh) else {
+        forget_match(asset);
+        return None;
+    };
     let key = format!(
         "clade-match:{:016x}:{:016x}:{}:{}",
         helio_clade_format::fnv1a64(asset.to_string_lossy().as_bytes()),
@@ -205,6 +225,10 @@ fn match_job(project: &Path, asset: &Path, bytes: &[u8]) -> Option<Job> {
         meta.size,
         meta.modified_nanos().unwrap_or(0)
     );
+    if checked().get(asset) == Some(&key) {
+        return None;
+    }
+    let done = key.clone();
     let name = asset
         .file_stem()
         .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
@@ -213,8 +237,10 @@ fn match_job(project: &Path, asset: &Path, bytes: &[u8]) -> Option<Job> {
     let touched = mesh.clone();
     Some(
         Job::new(key, format!("Check plant source: {name}"), move |_| {
-            let source =
-                PlantSource::decode(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+            let source = PlantSource::decode(&bytes).map_err(|e| {
+                forget_match(&path);
+                format!("{}: {e}", path.display())
+            })?;
             // A check that cannot be made is logged: it never fails what waits for the plant.
             match crate::clade_store::check_authored(&project, &source, &mesh) {
                 Ok(differs) => {
@@ -229,11 +255,16 @@ fn match_job(project: &Path, asset: &Path, bytes: &[u8]) -> Option<Job> {
                         match_findings(&name, &path, differs),
                     );
                 }
-                Err(error) => tracing::warn!(
-                    "clade: {} is not checked against its mesh ({error})",
-                    path.display()
-                ),
+                Err(error) => {
+                    tracing::warn!(
+                        "clade: {} is not checked against its mesh ({error})",
+                        path.display()
+                    );
+                    // A warning about the files as they were no longer holds.
+                    pulsar_findings::publish(&match_source(&path), Vec::new());
+                }
             }
+            checked().insert(path.clone(), done);
             Ok(())
         })
         .touches(&touched)
@@ -489,6 +520,39 @@ mod tests {
         );
         composed(layer(1).cook_hash());
         assert!(current_composed(None, &source, &bytes).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A source and mesh already checked are not checked again, a changed mesh is (also one changed
+    /// back), and the warning goes with the mesh.
+    #[test]
+    fn a_match_is_checked_once_for_the_files_as_they_are() {
+        let dir = std::env::temp_dir().join(format!("clade_match_once_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("plant.plantsrc");
+        let mesh = source.with_extension("mesh");
+        std::fs::write(&mesh, b"one").unwrap();
+
+        let first = match_job(&dir, &source, b"source").expect("never checked");
+        checked().insert(source.clone(), first.key.clone());
+        assert!(match_job(&dir, &source, b"source").is_none());
+
+        std::fs::write(&mesh, b"another").unwrap();
+        let second = match_job(&dir, &source, b"source").expect("the mesh changed");
+        checked().insert(source.clone(), second.key);
+        assert!(
+            match_job(&dir, &source, b"sauce").is_some(),
+            "the source changed"
+        );
+
+        pulsar_findings::publish(
+            &match_source(&source),
+            match_findings("plant", &source, Some("differs".into())),
+        );
+        std::fs::remove_file(&mesh).unwrap();
+        assert!(match_job(&dir, &source, b"source").is_none());
+        assert!(!pulsar_findings::snapshot().contains_key(&match_source(&source)));
+        assert!(!checked().contains_key(&source));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
