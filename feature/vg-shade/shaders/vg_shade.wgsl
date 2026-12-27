@@ -266,11 +266,11 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     // The indirect light the plant hides from this point, its parts and its crown, as its
     // impostor bakes it.
     let sky = vec2<u32>(normal0.w, normal1.w);
-    surface.ao *= 1.0 - clamp(crown_sky_occlusion(sky, p), 0.0, 1.0);
+    let header_flags = vg_composed_parts.header.flags;
+    surface.ao *= 1.0 - clamp(crown_sky_occlusion(sky, p), 0.0, 1.0) * vg_composed_shade_kept(header_flags);
     // The material shades in its content's space; the G-buffer holds the
     // drawn space's normal.
     surface.normal = content_to_drawn * surface.normal;
-    let header_flags = vg_composed_parts.header.flags;
     if vg_inst_composed(inst) && (header_flags & VGS_CROWN_ANY) != 0u {
         surface = vgs_crown_surface(surface, header_flags, input.world_position,
             vgs_obj_vec4(row_word + VGS_OBJ_BOUNDS), space, cam.view_proj, px, f32(params.height));

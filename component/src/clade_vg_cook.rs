@@ -945,6 +945,143 @@ mod tests {
         }
     }
 
+    /// The silhouette the skeleton keeps under virtual geometry (Plugin_Meshes#60's gate): the least
+    /// IoU of a bark prototype's cut at one pixel of error against all its bark.
+    const SKELETON_IOU: f64 = 0.989;
+    /// A view whose bark covers fewer pixels than this is not judged: silhouette IoU says nothing of
+    /// a thing about a pixel wide.
+    const SKELETON_JUDGED_PIXELS: f64 = 500.0;
+
+    /// The triangles the cut of `vgeo` draws from `cam`, `height` pixels tall, at one pixel of error.
+    fn skeleton_cut(vgeo: &[u8], cam: &helio_clade_build::fidelity::Camera, height: u32) -> Proto {
+        let reader = helio_vg_build::VgeoReader::parse(vgeo).expect("parses");
+        let projection = helio_vg_build::Projection {
+            eye: cam.eye,
+            scale: height as f32 / (2.0 * (cam.fov_y * 0.5).tan()),
+        };
+        let mut cut = Proto::default();
+        for selected in reader.select_clusters(1.0, &projection).expect("selects") {
+            let cluster = reader.decode(&selected).expect("decodes");
+            let base = cut.verts.len() as u32;
+            cut.verts.extend(cluster.positions.iter().map(|&p| Vertex {
+                p,
+                n: [0.0, 1.0, 0.0],
+                uv: [0.0; 2],
+            }));
+            cut.tris
+                .extend(cluster.tris.iter().map(|t| t.map(|i| base + u32::from(i))));
+            cut.tri_material
+                .extend(std::iter::repeat_n(0, cluster.tris.len()));
+        }
+        cut
+    }
+
+    /// Every bark prototype of the plants named: its cut against its full bark, silhouettes only, from
+    /// eight sides level and from below, with the prototype 512, 256 and 128 pixels wide. No device.
+    /// `CLADE_SKELETON_SOURCE` is one or more `.plantsrc` paths, separated by `;`.
+    #[test]
+    #[ignore = "reads plants outside the repository: CLADE_SKELETON_SOURCE"]
+    fn the_skeleton_keeps_its_silhouette_under_virtual_geometry() {
+        use helio_clade_build::fidelity::{Light, Plant, camera_for, compare, render};
+        const SIZE: u32 = 512;
+        let paths = std::env::var("CLADE_SKELETON_SOURCE").expect("CLADE_SKELETON_SOURCE");
+        let mut failed = Vec::new();
+        for path in paths.split(';').filter(|p| !p.is_empty()) {
+            let source =
+                PlantSource::decode(&std::fs::read(path).expect("reads")).expect("decodes");
+            let plant = helio_clade_build::cook::cook_asset(&source, 1);
+            let (composed, _) = cook(&plant).expect("cooks");
+            let materials = vec![Material::default(); plant.materials.len()];
+            let (pieces, _) = from_asset(&plant, materials.clone());
+            let mut judged_prototypes = 0;
+            for (index, (prototype, asset)) in plant
+                .prototypes
+                .iter()
+                .zip(&composed.prototypes)
+                .enumerate()
+            {
+                if !asset.parts.iter().all(|p| p.kind & KIND_SOLID != 0) {
+                    continue;
+                }
+                let full = Plant {
+                    protos: pieces.protos.clone(),
+                    placements: prototype
+                        .pieces
+                        .iter()
+                        .map(|piece| Placed {
+                            proto: piece.mesh,
+                            m: piece.transform,
+                        })
+                        .collect(),
+                    materials: materials.clone(),
+                };
+                let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+                for piece in &prototype.pieces {
+                    let m = &piece.transform;
+                    for v in &pieces.protos[piece.mesh as usize].verts {
+                        for k in 0..3 {
+                            let at =
+                                m[k][0] * v.p[0] + m[k][1] * v.p[1] + m[k][2] * v.p[2] + m[k][3];
+                            lo[k] = lo[k].min(at);
+                            hi[k] = hi[k].max(at);
+                        }
+                    }
+                }
+                let centre: [f32; 3] = std::array::from_fn(|k| 0.5 * (lo[k] + hi[k]));
+                let radius = 0.5 * (0..3).map(|k| (hi[k] - lo[k]).powi(2)).sum::<f32>().sqrt();
+                let (mut worst, mut sum, mut judged) = (1.0f64, 0.0f64, 0usize);
+                for share in [1.0f32, 0.5, 0.25] {
+                    for pitch in [0.0f32, 60.0] {
+                        for k in 0..8 {
+                            let cam = camera_for(
+                                centre,
+                                radius,
+                                share,
+                                (k as f32 * 45.0).to_radians(),
+                                pitch.to_radians(),
+                                60f32.to_radians(),
+                            );
+                            let cut = Plant::single(
+                                skeleton_cut(&asset.vgeo, &cam, SIZE),
+                                materials.clone(),
+                            );
+                            let want = render(&full, &cam, SIZE, SIZE, 4, &Light::default());
+                            let covered: f64 = want.coverage.iter().map(|&c| f64::from(c)).sum();
+                            if covered < SKELETON_JUDGED_PIXELS {
+                                continue;
+                            }
+                            let got = render(&cut, &cam, SIZE, SIZE, 4, &Light::default());
+                            let iou = compare(&got, &want).iou;
+                            worst = worst.min(iou);
+                            sum += iou;
+                            judged += 1;
+                        }
+                    }
+                }
+                if judged == 0 {
+                    continue;
+                }
+                judged_prototypes += 1;
+                let mean = sum / judged as f64;
+                println!(
+                    "{path}: bark prototype {index}: IoU mean {mean:.4}, worst {worst:.4} over {judged} views"
+                );
+                if worst < SKELETON_IOU {
+                    failed.push(format!("{path} prototype {index}: worst {worst:.4}"));
+                }
+            }
+            assert!(
+                judged_prototypes > 0,
+                "{path}: no bark prototype was judged"
+            );
+        }
+        assert!(
+            failed.is_empty(),
+            "under {SKELETON_IOU}: {}",
+            failed.join(", ")
+        );
+    }
+
     /// The composed plant holds what the hierarchy above the pieces came to, and the report says
     /// the same: root clusters a prototype, a merged level's own part row that no rule thins, a
     /// placement's bounds and coarsest error, the mean look, and a proxy exactly when its gate
