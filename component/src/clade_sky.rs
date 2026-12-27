@@ -16,11 +16,15 @@
 //! direction that is open is one the point is seen from, by its facing), which is what an atlas's
 //! texels average. Weighed by area alone, the buried leaves would darken the ones a viewer sees.
 //!
-//! A cut-out leaf counts as its whole triangle: the plant source holds no textures.
+//! A cut-out leaf is what its alpha test leaves of it (`helio_clade_build::picture::Cutout`), as
+//! the bake and the drawers see it: a ray goes through its holes, and through the back of a
+//! one-sided one, and no point is taken in a hole. A material whose source holds no opacity, or a
+//! cut-out only its graph makes, counts as its whole triangle.
 
 use glam::{Mat3, Vec3};
 use helio_clade_build::fidelity::Proto;
-use helio_impostor_bake::{Bvh, REFERENCE_OCCLUSION_RANGE};
+use helio_clade_build::picture::Cutout;
+use helio_impostor_bake::{Bvh, Hit, REFERENCE_OCCLUSION_RANGE};
 use helio_mesh_api::{crown_sky_light, pack_crown_sky};
 use rayon::prelude::*;
 
@@ -28,6 +32,9 @@ use crate::clade_vg::ComposedPlacement;
 
 /// Points a placement's surfaces are sampled at.
 const POINTS: usize = 64;
+/// Candidates a point of a prototype with cut-outs is chosen from, so that `POINTS` of them lie
+/// on what the cut-outs leave.
+const CANDIDATES: usize = 8;
 /// Rays a point traces.
 const RAYS: usize = 32;
 /// Part occlusion rays a point traces a side.
@@ -42,19 +49,44 @@ const BURIED: f64 = 0.02;
 /// gradient across itself.
 const RIDGE: f64 = 0.005;
 
+/// A cut-out triangle: what its alpha test leaves of it.
+struct CutTriangle<'m> {
+    mask: &'m Cutout,
+    uv: [[f32; 2]; 3],
+    /// Its material is drawn from one side: from behind there is nothing.
+    one_sided: bool,
+}
+
+impl CutTriangle<'_> {
+    /// Whether the surface is there at the barycentrics `u` and `v` of the second and third corner.
+    fn keeps(&self, u: f32, v: f32) -> bool {
+        let [a, b, c] = self.uv;
+        self.mask.keeps(std::array::from_fn(|k| {
+            a[k] + (b[k] - a[k]) * u + (c[k] - a[k]) * v
+        }))
+    }
+}
+
 /// A prototype as the rays meet it, and the points its placements are measured at.
-pub struct SkyPrototype {
+pub struct SkyPrototype<'m> {
     bvh: Bvh,
+    /// Per triangle, its cut-out.
+    cut: Vec<Option<CutTriangle<'m>>>,
+    /// Per triangle, its winding's normal (not unit).
+    faces: Vec<Vec3>,
     /// Its box: centre and half diagonal.
     centre: Vec3,
     radius: f32,
+    /// The area its cut-outs leave.
     area: f64,
-    /// Points on its surfaces, spread by area, and the normals there.
+    /// Points on what its cut-outs leave of its surfaces, spread by area, and the normals there.
     points: Vec<(Vec3, Vec3)>,
 }
 
-impl SkyPrototype {
-    pub fn new(proto: &Proto) -> Self {
+impl<'m> SkyPrototype<'m> {
+    /// `masks` and `two_sided` are per material of `proto.tri_material`
+    /// (`helio_clade_build::picture::Cutout::of`); a material past their end is whole.
+    pub fn new(proto: &Proto, masks: &'m [Option<Cutout>], two_sided: &[bool]) -> Self {
         let positions: Vec<Vec3> = proto.verts.iter().map(|v| Vec3::from_array(v.p)).collect();
         let indices: Vec<u32> = proto.tris.iter().flatten().copied().collect();
         let bvh = Bvh::new(&positions, &indices);
@@ -65,6 +97,25 @@ impl SkyPrototype {
                 ((min + max) * 0.5, (max - min).length() * 0.5)
             });
         let corners = |tri: usize| proto.tris[tri].map(|i| positions[i as usize]);
+        let cut: Vec<Option<CutTriangle<'m>>> = proto
+            .tris
+            .iter()
+            .enumerate()
+            .map(|(tri, corners)| {
+                let material = *proto.tri_material.get(tri)? as usize;
+                Some(CutTriangle {
+                    mask: masks.get(material)?.as_ref()?,
+                    uv: corners.map(|i| proto.verts[i as usize].uv),
+                    one_sided: !two_sided.get(material).copied().unwrap_or(true),
+                })
+            })
+            .collect();
+        let faces = (0..proto.tris.len())
+            .map(|tri| {
+                let [a, b, c] = corners(tri);
+                (b - a).cross(c - a)
+            })
+            .collect();
         let mut area = 0.0f64;
         let sums: Vec<f64> = (0..proto.tris.len())
             .map(|tri| {
@@ -73,12 +124,18 @@ impl SkyPrototype {
                 area
             })
             .collect();
-        let points = if area > 0.0 {
-            (0..POINTS)
-                .map(|i| {
-                    let at = (i as f64 + 0.5) / POINTS as f64 * area;
-                    let [a, b, c] =
-                        corners(sums.partition_point(|&sum| sum <= at).min(sums.len() - 1));
+        // Candidates spread by area; a whole prototype keeps every one of exactly `POINTS`.
+        let candidates = if cut.iter().any(Option::is_some) {
+            POINTS * CANDIDATES
+        } else {
+            POINTS
+        };
+        let kept: Vec<(Vec3, Vec3)> = if area > 0.0 {
+            (0..candidates)
+                .filter_map(|i| {
+                    let at = (i as f64 + 0.5) / candidates as f64 * area;
+                    let tri = sums.partition_point(|&sum| sum <= at).min(sums.len() - 1);
+                    let [a, b, c] = corners(tri);
                     // The plastic number's sequence over the triangle.
                     let (mut u, mut v) = (
                         (0.5 + i as f32 * 0.754_877_7).fract(),
@@ -87,22 +144,54 @@ impl SkyPrototype {
                     if u + v > 1.0 {
                         (u, v) = (1.0 - u, 1.0 - v);
                     }
-                    (
+                    if cut[tri].as_ref().is_some_and(|cut| !cut.keeps(u, v)) {
+                        return None;
+                    }
+                    Some((
                         a + (b - a) * u + (c - a) * v,
                         (b - a).cross(c - a).normalize_or_zero(),
-                    )
+                    ))
                 })
                 .collect()
         } else {
             Vec::new()
         };
+        let area = area * kept.len() as f64 / candidates as f64;
+        let count = kept.len().min(POINTS);
+        let points = (0..count).map(|k| kept[k * kept.len() / count]).collect();
         Self {
             bvh,
+            cut,
+            faces,
             centre,
             radius,
             area,
             points,
         }
+    }
+
+    /// Whether the surface is there for a ray along `direction` meeting it at `hit`, by the
+    /// bake's rule (`bake_trace.wgsl`, `bake_surface.wgsl`).
+    fn stops(&self, hit: Hit, direction: Vec3) -> bool {
+        let tri = hit.triangle as usize;
+        match self.cut.get(tri).and_then(Option::as_ref) {
+            Some(cut) => {
+                !(cut.one_sided && self.faces[tri].dot(direction) > 0.0) && cut.keeps(hit.u, hit.v)
+            }
+            None => true,
+        }
+    }
+
+    /// Whether anything of the prototype stops the ray before `reach`.
+    fn blocks(&self, origin: Vec3, direction: Vec3, reach: f32) -> bool {
+        let (mut from, mut past) = (0.0, u32::MAX);
+        while let Some(hit) = self.bvh.intersect(origin, direction, from, reach, past) {
+            if self.stops(hit, direction) {
+                return true;
+            }
+            (from, past) = (hit.t, hit.triangle);
+        }
+        false
     }
 }
 
@@ -116,7 +205,7 @@ pub struct PlantSky {
 
 /// A placed prototype: a point `p` of it is at `turn * p + offset` in the plant.
 struct Placed<'a> {
-    prototype: &'a SkyPrototype,
+    prototype: &'a SkyPrototype<'a>,
     turn: Mat3,
     back: Mat3,
     offset: Vec3,
@@ -127,7 +216,7 @@ struct Placed<'a> {
 
 impl<'a> Placed<'a> {
     /// `None` where there is nothing to place, or the transform flattens it.
-    fn new(prototypes: &'a [SkyPrototype], placement: &ComposedPlacement) -> Option<Self> {
+    fn new(prototypes: &'a [SkyPrototype<'a>], placement: &ComposedPlacement) -> Option<Self> {
         let prototype = prototypes
             .get(placement.prototype as usize)
             .filter(|p| !p.points.is_empty())?;
@@ -162,16 +251,11 @@ impl<'a> Placed<'a> {
 
     fn blocks(&self, origin: Vec3, direction: Vec3, reach: f32) -> bool {
         // The direction keeps its scaled length, so distances along the ray are the plant's.
-        self.prototype
-            .bvh
-            .intersect(
-                self.back * (origin - self.offset),
-                self.back * direction,
-                0.0,
-                reach,
-                u32::MAX,
-            )
-            .is_some()
+        self.prototype.blocks(
+            self.back * (origin - self.offset),
+            self.back * direction,
+            reach,
+        )
     }
 }
 
@@ -354,7 +438,7 @@ fn fit(
 /// The indirect light a plant hides from each of `placements` (of `prototypes`, in their order)
 /// and from the plant as a whole, whose bounding sphere is `sphere`.
 pub fn plant_sky(
-    prototypes: &[SkyPrototype],
+    prototypes: &[SkyPrototype<'_>],
     placements: &[ComposedPlacement],
     sphere: ([f32; 3], f32),
 ) -> PlantSky {
@@ -442,7 +526,7 @@ pub fn plant_sky(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use helio_clade_build::fidelity::Vertex;
+    use helio_clade_build::fidelity::{Material, Texture, Vertex};
     use helio_clade_format::source::Affine;
     use helio_mesh_api::{crown_sky_light, crown_sky_plane};
 
@@ -522,12 +606,120 @@ mod tests {
     }
 
     fn sky_of(proto: &Proto, placements: &[ComposedPlacement], radius: f32) -> PlantSky {
-        plant_sky(&[SkyPrototype::new(proto)], placements, ([0.0; 3], radius))
+        plant_sky(&[whole(proto)], placements, ([0.0; 3], radius))
     }
 
     /// The hidden share a plane gives at a point.
     fn at(plane: [f32; 4], p: Vec3) -> f32 {
         Vec3::new(plane[0], plane[1], plane[2]).dot(p) + plane[3]
+    }
+
+    /// A prototype without cut-outs.
+    fn whole(proto: &Proto) -> SkyPrototype<'static> {
+        SkyPrototype::new(proto, &[], &[])
+    }
+
+    /// The alpha test of a texture that is opaque on the left `kept` of its width.
+    fn cut_out(kept: f32) -> Vec<Option<Cutout>> {
+        const SIDE: u32 = 16;
+        let texels = (0..SIDE * SIDE)
+            .map(|i| {
+                let there = ((i % SIDE) as f32 + 0.5) / (SIDE as f32) < kept;
+                [1.0, 1.0, 1.0, if there { 1.0 } else { 0.0 }]
+            })
+            .collect();
+        Cutout::of(&[Material {
+            albedo: Some(Texture {
+                w: SIDE,
+                h: SIDE,
+                texels,
+            }),
+            alpha_cutoff: Some(0.5),
+            ..Material::default()
+        }])
+    }
+
+    /// A level card of side `size` about `centre`, its u along x, facing up.
+    fn card(centre: Vec3, size: f32) -> Proto {
+        let corner = |x: f32, z: f32| Vertex {
+            p: (centre + Vec3::new(x - 0.5, 0.0, 0.5 - z) * size).to_array(),
+            n: [0.0, 1.0, 0.0],
+            uv: [x, z],
+        };
+        Proto {
+            verts: vec![
+                corner(0.0, 0.0),
+                corner(1.0, 0.0),
+                corner(1.0, 1.0),
+                corner(0.0, 1.0),
+            ],
+            tris: vec![[0, 1, 2], [0, 2, 3]],
+            tri_material: vec![0, 0],
+        }
+    }
+
+    /// A ray goes through a cut-out's holes, and through the back of a one-sided one, as the
+    /// impostor's bake lets it.
+    #[test]
+    fn a_ray_passes_what_the_alpha_test_cuts_away() {
+        let proto = card(Vec3::ZERO, 2.0);
+        let masks = cut_out(0.5);
+        let two = SkyPrototype::new(&proto, &masks, &[true]);
+        let one = SkyPrototype::new(&proto, &masks, &[false]);
+        let down = |x: f32| (Vec3::new(x, 1.0, 0.1), Vec3::NEG_Y);
+        let up = |x: f32| (Vec3::new(x, -1.0, 0.1), Vec3::Y);
+        for (from, direction) in [down(-0.5), up(-0.5)] {
+            assert!(two.blocks(from, direction, 3.0), "the kept half stops it");
+        }
+        for (from, direction) in [down(0.5), up(0.5)] {
+            assert!(!two.blocks(from, direction, 3.0), "the hole lets it by");
+            assert!(whole(&proto).blocks(from, direction, 3.0));
+        }
+        let (from, direction) = down(-0.5);
+        assert!(one.blocks(from, direction, 3.0), "its front");
+        let (from, direction) = up(-0.5);
+        assert!(!one.blocks(from, direction, 3.0), "its back");
+        // No point is in a hole, and only what is left is area.
+        assert_eq!(two.points.len(), POINTS);
+        assert!(
+            two.points.iter().all(|(p, _)| p.x < 0.07),
+            "{:?}",
+            two.points
+        );
+        assert!(
+            (two.area - 2.0).abs() < 0.25,
+            "{} of 4 kept by half",
+            two.area
+        );
+    }
+
+    /// Cards that are all holes around a leaf hide nothing from it: counted whole, they hid most
+    /// of its light, and the near plant was darker than its impostor.
+    #[test]
+    fn cards_cut_all_away_hide_nothing() {
+        let under = card(Vec3::ZERO, 0.2);
+        let lid = card(Vec3::ZERO, 4.0);
+        // One column of texels in sixteen is leaf.
+        let holes = cut_out(0.07);
+        let solid = cut_out(1.0);
+        let placement = |prototype: u32, y: f32, radius: f32| ComposedPlacement {
+            prototype,
+            transform: affine(Mat3::IDENTITY, Vec3::new(0.0, y, 0.0)),
+            sphere: [0.0, y, 0.0, radius],
+            ..Default::default()
+        };
+        let placements = [placement(0, 0.0, 0.15), placement(1, 0.3, 2.9)];
+        let hidden = |lid_masks: &[Option<Cutout>]| {
+            let prototypes = [whole(&under), SkyPrototype::new(&lid, lid_masks, &[true])];
+            let sky = plant_sky(&prototypes, &placements, ([0.0; 3], 3.0));
+            helio_mesh_api::unpack_crown_sky(sky.placements[0]).0
+        };
+        assert!(hidden(&solid) > 0.4, "{} under a solid lid", hidden(&solid));
+        assert!(
+            hidden(&holes) < 0.15,
+            "{} under a lid of holes",
+            hidden(&holes)
+        );
     }
 
     #[test]
@@ -539,19 +731,11 @@ mod tests {
             sphere: [0.0, 3.0, 0.0, 0.08],
             ..Default::default()
         };
-        let sky = plant_sky(
-            &[SkyPrototype::new(&one)],
-            &[placement],
-            ([0.0, 3.0, 0.0], 0.08),
-        );
+        let sky = plant_sky(&[whole(&one)], &[placement], ([0.0, 3.0, 0.0], 0.08));
         assert_eq!(sky.placements, [0]);
         assert!(sky.plant.iter().all(|x| x.abs() < 1e-3), "{:?}", sky.plant);
         // Nothing to measure: open.
-        let none = plant_sky(
-            &[SkyPrototype::new(&Proto::default())],
-            &[placement],
-            ([0.0; 3], 1.0),
-        );
+        let none = plant_sky(&[whole(&Proto::default())], &[placement], ([0.0; 3], 1.0));
         assert_eq!((none.placements, none.plant), (vec![0], [0.0; 4]));
     }
 
@@ -606,7 +790,7 @@ mod tests {
             }
         }
         let whole = expanded(&branch, &placements).0;
-        let prototypes = [SkyPrototype::new(&branch)];
+        let prototypes = [whole(&branch)];
         let crown = Crown::new(
             placements
                 .iter()
@@ -676,7 +860,7 @@ mod tests {
             .map(|(p, &word)| crown_sky_plane(word, p.sphere, &p.transform))
             .collect();
         let (whole, faces) = expanded(&branch, &placements);
-        let prototypes = [SkyPrototype::new(&branch)];
+        let prototypes = [whole(&branch)];
         let mut numbers = Numbers(23);
         let (mut count, mut baked, mut near, mut proxy, mut squares) =
             (0usize, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
