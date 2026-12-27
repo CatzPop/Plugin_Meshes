@@ -441,7 +441,7 @@ pub static IMPOSTORS: Group = Group {
             SHADOWS,
             (0, 4),
             2,
-            "How many of the nearest shadow ranges keep the full meshes' shadows (1: to 16 m, 2: to 80 m). More gives sun flecks through leaves farther out and redraws them as you move. 0: every tree is traced",
+            "How many of the nearest shadow ranges keep the full meshes' shadows (1: the nearest, 2: the nearest two). The ranges follow how near and how far the surfaces on screen are, so their reach in metres changes with the view. More gives sun flecks through leaves farther out and redraws them as you move. 0: every tree is traced",
         ))),
         advanced(metres(only_when("traced_shadows", "true", integer(
             "traced_cell_metres",
