@@ -116,7 +116,7 @@ struct Extents {
 
 /// On an entity a host made in the scene (its holders, its wants): dead once that host is (its
 /// renderer was dropped).
-pub(crate) struct HeldBy(Weak<()>);
+pub(crate) struct HeldBy(pub(crate) Weak<()>);
 
 /// The entities of hosts that are gone: nothing else would ever let go of their meshes.
 fn abandoned_holders(world: &World) -> Vec<Entity> {
