@@ -709,10 +709,11 @@ const RAY_OFFSET: f32 = 0.003;
 /// the meshes themselves. A mesh drawn as an impostor is still its triangles to the rays, so the
 /// atlas's points are shadowed by the leaves they stand for.
 ///
-/// What it finds: with leaves that let light through, the crown's lobe hides the loss (the atlas
-/// stays at least as bright). With leaves that let none through, the atlas at its finest level
-/// takes about a fifth to a third less direct light than the triangles with the sun to the side or
-/// behind the tree. The coarser levels lose less, their points standing nearer the crown's surface.
+/// What it finds: without the shadow the atlas gives opaque leaves the light of the triangles, since
+/// the normal comes from the texel that was hit. With leaves that let light through, the crown's
+/// lobe hides the loss to the shadow. With leaves that let none through, the atlas at its finest
+/// level takes about a tenth to a quarter less direct light than the triangles. The coarser levels
+/// lose less, their points standing nearer the crown's surface.
 ///
 /// `cargo test -p helio-impostor-bake --release --test crown_light traced_sun -- --nocapture`
 #[test]
@@ -803,10 +804,12 @@ fn traced_sun_on_opaque_and_on_thin_leaves() {
                 "level {level}, sun {name}: atlas/triangles: thin leaves {thin:.2}, opaque leaves {solid:.2} ({unshadowed:.2} unshadowed)"
             );
             if level == 0 {
-                assert!(thin > 1.0, "{name}: {thin}");
+                assert!((0.9..1.25).contains(&thin), "{name}: {thin}");
+                // The normals are the leaves': blended ones gave too much or too little here.
+                assert!((0.9..1.2).contains(&unshadowed), "{name}: {unshadowed}");
                 if azimuth > 45.0 {
                     // Darker than the triangles, and the ray's shadow is part of it.
-                    assert!(solid < 0.85, "{name}: {solid}");
+                    assert!(solid < 0.9, "{name}: {solid}");
                     assert!(solid < 0.95 * unshadowed, "{name}: {solid}, {unshadowed}");
                 }
             }
