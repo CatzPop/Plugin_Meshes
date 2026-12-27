@@ -14,8 +14,13 @@
 //! what is already cooked or authored is used.
 //!
 //! The work follows changes: the mesh components' journal, and each held mesh's readiness.
+//!
+//! A scene may be drawn by several renderers, each with its own host. A host names a plant once
+//! its own renderer draws it (never by what another one has), and the entity its wants are on is
+//! despawned by another host of the scene if it goes away without doing so itself.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Weak};
 
 use engine_backend::scene::SharedScene;
 use helio_mesh_api::{MeshPlantRun, OwnedGeometryWant, OwnedGeometryWants};
@@ -26,6 +31,7 @@ use pulsar_scenedb::{
 
 use crate::clade_store::SourceState;
 use crate::components::{StaticMeshComponent, key_words};
+use crate::owned_geometry_host::OwnedGeometryHost;
 use crate::virtual_geometry_instances::PlantTable;
 
 /// A mesh asset and the material overrides drawn with it.
@@ -36,6 +42,29 @@ struct Mesh {
     want: OwnedGeometryWant,
     ready: bool,
     objects: HashSet<Entity>,
+}
+
+/// On the entity a host's wants are on: dead once that host is (its renderer was dropped).
+struct HeldBy(Weak<()>);
+
+/// The wants' entities of hosts that are gone: nothing else would ever let go of their meshes.
+fn abandoned_holders(world: &World) -> Vec<Entity> {
+    world
+        .query::<&HeldBy>()
+        .filter(|(_, held)| held.0.strong_count() == 0)
+        .map(|(entity, _)| entity)
+        .collect()
+}
+
+fn despawn_abandoned(scene: &SharedScene) {
+    let abandoned = abandoned_holders(&scene.read().world);
+    if abandoned.is_empty() {
+        return;
+    }
+    let mut scene = scene.write();
+    for holder in abandoned {
+        scene.world.despawn(holder);
+    }
 }
 
 #[derive(Default)]
@@ -53,6 +82,8 @@ pub struct PlantObjectsHost {
     dirty: HashSet<Entity>,
     /// The entity the wants are on, and whether they changed.
     holder: Option<Entity>,
+    /// Lives as long as this host ([`HeldBy`]).
+    alive: Arc<()>,
     wants_changed: bool,
     ran: bool,
     rebuild: bool,
@@ -90,7 +121,8 @@ impl PlantObjectsHost {
         std::mem::take(&mut self.rebuild)
     }
 
-    pub fn sync(&mut self, scene: &SharedScene, wanted: bool) {
+    /// `owned` is this renderer's own holder of the wanted meshes.
+    pub fn sync(&mut self, scene: &SharedScene, wanted: bool, owned: &OwnedGeometryHost) {
         self.rebuild |= self.link.set_wanted(wanted);
         if !wanted {
             if std::mem::take(&mut self.ran) {
@@ -99,12 +131,13 @@ impl PlantObjectsHost {
             return;
         }
         self.ran = true;
+        despawn_abandoned(scene);
         {
             let scene = scene.read();
             self.follow(&scene.world);
         }
         self.hold_wants(scene);
-        self.name_plants();
+        self.name_plants(|key| owned.plant_drawn(key));
     }
 
     /// Drops everything: the objects draw their mesh.
@@ -118,6 +151,7 @@ impl PlantObjectsHost {
         self.dirty.clear();
         self.cursor = None;
         self.link.set_listed(false);
+        despawn_abandoned(scene);
         if let Some(holder) = self.holder.take() {
             let mut scene = scene.write();
             if scene.world.is_alive(holder) {
@@ -236,13 +270,19 @@ impl PlantObjectsHost {
         let mut scene = scene.write();
         let holder = *self.holder.get_or_insert_with(|| scene.world.spawn());
         scene.world.insert(holder, OwnedGeometryWants(wants));
+        scene
+            .world
+            .insert(holder, HeldBy(Arc::downgrade(&self.alive)));
     }
 
-    /// Writes the table rows of the objects whose plant's readiness changed.
-    fn name_plants(&mut self) {
+    /// Writes the table rows of the objects whose plant's readiness changed. `drawn`: whether
+    /// this renderer draws the plant of the mesh with a want's key. The want's own
+    /// `plant_ready` is shared by the scene's renderers, and one that named a plant it has not
+    /// loaded would take the object out of its draws and draw nothing in its place.
+    fn name_plants(&mut self, drawn: impl Fn(u128) -> bool) {
         let run_ready = self.link.ready();
         for mesh in self.meshes.values_mut() {
-            let ready = run_ready && mesh.want.plant_ready();
+            let ready = run_ready && drawn(mesh.want.key());
             if ready != mesh.ready {
                 mesh.ready = ready;
                 self.dirty.extend(mesh.objects.iter().copied());
@@ -284,5 +324,57 @@ mod tests {
         assert!(host.meshes.is_empty() && host.wants_changed);
         // Never named: the plant was not ready.
         assert_eq!(host.table.named(), 0);
+    }
+
+    /// A host whose run can draw, with `object` drawing `tree.mesh`.
+    fn host_with(object: Entity) -> PlantObjectsHost {
+        let mut host = PlantObjectsHost::default();
+        host.link.set_wanted(true);
+        host.link.set_built();
+        host.track(object, Some((("tree.mesh".to_owned(), String::new()), 7)));
+        host
+    }
+
+    #[test]
+    fn an_object_is_named_only_while_this_renderer_draws_its_plant() {
+        let mut host = host_with(Entity(1));
+        // Another renderer of the scene laid the plant out: the shared want says ready.
+        for mesh in host.meshes.values() {
+            mesh.want.set_plant_ready(true);
+        }
+        host.name_plants(|_| false);
+        assert_eq!(host.table.named(), 0);
+        host.name_plants(|_| true);
+        assert_eq!(host.table.named(), 1);
+        host.name_plants(|_| false);
+        assert_eq!(host.table.named(), 0);
+    }
+
+    /// A rescan (the change journal overflowed) drops and tracks every object again: a plant
+    /// this renderer draws stays named, so no frame falls back to the mesh.
+    #[test]
+    fn an_object_tracked_again_keeps_its_plant() {
+        let mut host = host_with(Entity(1));
+        host.name_plants(|_| true);
+        host.track(Entity(1), None);
+        host.track(
+            Entity(1),
+            Some((("tree.mesh".to_owned(), String::new()), 7)),
+        );
+        host.name_plants(|_| true);
+        assert_eq!(host.table.named(), 1);
+    }
+
+    #[test]
+    fn the_wants_of_a_host_that_is_gone_are_abandoned() {
+        let mut world = World::new();
+        let alive = Arc::new(());
+        let (kept, left) = (world.spawn(), world.spawn());
+        world.insert(kept, HeldBy(Arc::downgrade(&alive)));
+        let gone = Arc::new(());
+        world.insert(left, HeldBy(Arc::downgrade(&gone)));
+        assert!(abandoned_holders(&world).is_empty());
+        drop(gone);
+        assert_eq!(abandoned_holders(&world), [left]);
     }
 }
