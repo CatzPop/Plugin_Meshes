@@ -1258,6 +1258,11 @@ impl RenderPass for ImpostorDebugPass {
         &self.decls
     }
 
+    /// Its programs are made off the frame.
+    fn needs_frame(&self) -> bool {
+        self.march.compiling() || self.boxes.compiling()
+    }
+
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         let target = self.target;
         if marched(self.mode) {
