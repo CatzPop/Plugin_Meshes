@@ -278,6 +278,7 @@ struct GpuInstanceAabbOut {
 @group(0) @binding(7) var<storage, read> classic_suppressed_fg: array<u32>;
 const INSTANCE_FLAG_CLASSIC_SUPPRESSED: u32 = 1u << 4u; // mirrors helio_mesh_api
 const INSTANCE_FLAG_IMPOSTOR_READY: u32 = 1u << 7u; // mirrors helio_mesh_api
+const INSTANCE_FLAG_PORTAL_CLASSIC: u32 = 1u << 25u; // mirrors helio_mesh_api
 
 // Whether two transforms are the same, bit for bit.
 fn same_transform(a: array<array<f32, 4>, 4>, b: array<array<f32, 4>, 4>) -> bool {
@@ -303,6 +304,9 @@ fn gather_one(i: u32, src: u32) {
         let representation = classic_suppressed_fg[src];
         if (representation & REPRESENTATION_SUPPRESSED) != 0u {
             row_flags = row_flags | INSTANCE_FLAG_CLASSIC_SUPPRESSED;
+        }
+        if (representation & REPRESENTATION_PORTAL_CLASSIC) != 0u {
+            row_flags = row_flags | INSTANCE_FLAG_PORTAL_CLASSIC;
         }
         if (representation & REPRESENTATION_IMPOSTOR) != 0u {
             row_flags = row_flags | INSTANCE_FLAG_IMPOSTOR_READY;
