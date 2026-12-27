@@ -933,7 +933,12 @@ impl SceneDerivation for OwnedGeometryPublisher {
                     }
                     | table.clade.crown.flags()
                     | helio_vg_format::composed::shade_lift_flags(table.clade.shade_lift),
-                forced_level: table.clade.force_level,
+                forced_level: table.clade.force_level
+                    | if table.clade.dotted_leaf_edges {
+                        helio_vg_format::composed::HASHED_CUT_OUT
+                    } else {
+                        0
+                    },
                 highlight: table.highlight,
             };
             ctx.queue
