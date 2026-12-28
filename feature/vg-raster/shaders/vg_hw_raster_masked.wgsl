@@ -43,7 +43,11 @@ fn vs_masked(
     @builtin(instance_index) draw_instance: u32,
     @location(0) bin_first: u32,
 ) -> MVsOut {
-    let ii = draw_instance + bin_first;
+    return hw_masked_vertex(vi, draw_instance + bin_first);
+}
+
+// Vertex `vi` of visible cluster `ii`.
+fn hw_masked_vertex(vi: u32, ii: u32) -> MVsOut {
     var out: MVsOut;
     out.pos = vec4<f32>(0.0, 0.0, 2.0, 1.0);
     out.id = 0u;

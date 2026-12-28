@@ -28,6 +28,10 @@ const VG_INST_SWAYS: u32 = 1024u;
 const VG_INST_REVERSED_FACES: u32 = 2048u;
 // `INST_SKINNED`: joints move the instance's vertices (`vg_skin.wgsl`).
 const VG_INST_SKINNED: u32 = 4096u;
+// Which of a cull's views the instance is for (`vg_inst_view`): 0 but in the seeds of a cull of
+// several (the faces of a shadow atlas).
+const VG_INST_VIEW_SHIFT: u32 = 13u;
+const VG_INST_VIEWS: u32 = 8u;
 // An owner published the instance: `object_row` indexes `vg_published_objects`
 // (`helio_vg_format::INST_PUBLISHED`).
 const VG_INST_PUBLISHED: u32 = 128u;
@@ -122,6 +126,7 @@ struct VgVisibleCluster {
 
 // Whether an instance's object rows are composed rows (`object_row_wgsl`).
 fn vg_inst_composed(inst: VgInstance) -> bool { return (inst.flags & VG_INST_COMPOSED) != 0u; }
+fn vg_inst_view(flags: u32) -> u32 { return (flags >> VG_INST_VIEW_SHIFT) & (VG_INST_VIEWS - 1u); }
 fn vg_inst_published(inst: VgInstance) -> bool { return (inst.flags & VG_INST_PUBLISHED) != 0u; }
 // The asset-local part row a cluster's parts start at (`GpuCluster::part_index`).
 fn vg_cluster_part(c: VgCluster) -> u32 { return c.flags >> VG_CLUSTER_PART_SHIFT; }

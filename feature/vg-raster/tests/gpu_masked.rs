@@ -557,7 +557,9 @@ fn hardware_masked_two_sided_keeps_back_faces_and_single_sided_drops_them() {
 /// the light is on, its material two-sided or not.
 #[test]
 fn a_depth_map_holds_the_cut_out_from_both_sides() {
-    use helio_pass_vg_raster::depth::{VgDepthInputs, VgDepthRaster, SHADOW_DEPTH_FORMAT};
+    use helio_pass_vg_raster::depth::{
+        VgDepthInputs, VgDepthRaster, VgDepthTile, SHADOW_DEPTH_FORMAT, TILES_BYTES,
+    };
     let _lock = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let Some(g) = gpu() else { return };
     let raster = VgDepthRaster::new(&g.device);
@@ -613,11 +615,18 @@ fn a_depth_map_holds_the_cut_out_from_both_sides() {
             &state,
             wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::VERTEX,
         );
+        let tiles = buffer_init(
+            &g,
+            "tiles",
+            &[VgDepthTile::default(); TILES_BYTES as usize / std::mem::size_of::<VgDepthTile>()],
+            wgpu::BufferUsages::UNIFORM,
+        );
         let view_refs: Vec<&wgpu::TextureView> = alpha.views.iter().collect();
         let groups = raster.groups(
             &g.device,
             &VgDepthInputs {
                 camera: &camera,
+                tiles: &tiles,
                 pages: &pages,
                 asset_quant: &quant,
                 visible: &visible,
@@ -657,7 +666,7 @@ fn a_depth_map_holds_the_cut_out_from_both_sides() {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            raster.draw(&mut pass, &groups, &state);
+            raster.draw(&mut pass, &groups, &state, 0);
         }
         g.queue.submit([enc.finish()]);
         let depths = read_vis(&g, &depth);
