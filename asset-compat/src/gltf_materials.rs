@@ -3,7 +3,6 @@
 //! material rows of a scene loaded here ([`apply`]) and for the import of a
 //! source as assets (`meshes_component`'s `gltf_extras`).
 
-use std::io::Read;
 use std::path::Path;
 
 use helio_mats::{MaterialGlass, MaterialRow, FLAG_ALPHA_BLEND, FLAG_TRANSPARENT_ONLY};
@@ -191,32 +190,9 @@ impl MaterialExtras {
     }
 }
 
-/// [`apply`] for the source at `path`: a glTF's document alone is read again,
-/// not a `.glb`'s binary chunk.
-// Helio-layer format crate (below Pulsar, so no `engine_fs`): the scene's loader
-// (`solid_rs`) opened the model by the same real path.
-#[allow(clippy::disallowed_methods)]
+/// [`apply`] for the source at `path`.
 pub(crate) fn apply_file(path: &Path, scene: &mut crate::ConvertedScene) {
-    let is = |ext: &str| {
-        path.extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case(ext))
-    };
-    let bytes = if is("gltf") {
-        std::fs::read(path).ok()
-    } else if is("glb") {
-        std::fs::File::open(path).ok().and_then(|mut file| {
-            // The header, then the first chunk's: the document's.
-            let mut head = [0; 20];
-            file.read_exact(&mut head).ok()?;
-            let length = u32::from_le_bytes(head[12..16].try_into().ok()?);
-            let mut bytes = head.to_vec();
-            file.take(u64::from(length)).read_to_end(&mut bytes).ok()?;
-            Some(bytes)
-        })
-    } else {
-        None
-    };
-    if let Some(bytes) = bytes {
+    if let Some(bytes) = crate::texture_loader::gltf_document(path) {
         apply(&bytes, scene);
     }
 }
