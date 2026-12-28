@@ -205,8 +205,8 @@ pub trait ClusterCasterDrawer: Send + Sync {
     /// their layers are drawn again. Asked once a frame.
     fn stale_faces(&self, stale: &mut dyn FnMut(usize));
 
-    /// Records `faces`, each a cull and a depth pass of its own. Called once a frame at most, with
-    /// the faces of every layer.
+    /// Records `faces`, those of one layer together. Called once a frame at most, with the faces of
+    /// every layer.
     fn draw(
         &self,
         frame: &ClusterCasterFrame<'_>,
