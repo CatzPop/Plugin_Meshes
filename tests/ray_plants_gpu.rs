@@ -202,7 +202,6 @@ impl Bench {
     /// [`Self::prepare`] with the plants within `plant_radius` traced.
     fn prepare_within(&mut self, eye: DVec3, plant_radius: f64) {
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        let stats = helio_core::FrameStats::new(&self.device);
         self.rays.prepare(
             &self.world,
             ORIGIN,
@@ -214,8 +213,9 @@ impl Bench {
             &self.skins,
             &SkinCacheFrame::default(),
             &mut encoder,
-            &stats,
         );
+        self.rays
+            .record(&mut encoder, &helio_core::FrameStats::new(&self.device));
         self.queue.submit([encoder.finish()]);
     }
 
