@@ -374,7 +374,8 @@ fn a_ray_knows_that_a_character_is_drawn_as_clusters() {
 
     let small = |stage: &mut Stage| {
         let mesh = stage.world.get::<SkeletalMeshComponent>(who).unwrap();
-        mesh.drawn_as(0.1, true);
+        assert!(mesh.drawn_as(0.1, true), "another level is due");
+        crate::components::ask_for_levels(&stage.world, vec![who]);
         crate::components::choose_skinned_levels(&mut stage.world);
     };
     small(&mut stage);
