@@ -119,6 +119,8 @@ pub mod plant_objects_host;
 #[cfg(feature = "gpu")]
 mod plant_scene;
 #[cfg(feature = "gpu")]
+mod pose_table;
+#[cfg(feature = "gpu")]
 mod proxy_pool;
 #[cfg(feature = "gpu")]
 pub mod ray_scene;

@@ -146,6 +146,8 @@ struct VgSeed {
 // (`VGC_FLAG_CURRENT_HIZ` with `VGC_FLAG_TWO_PHASE`): last frame's, in its early
 // phase (`occlusion_policy`). A 1x1 stand-in otherwise (`aux_valid` 0).
 @group(0) @binding(27) var hiz_aux_tex: texture_2d<f32>;
+// Binding 28 (`vg_poses`, the poses of skinned instances) is declared by the
+// text of `helio_vg_format::skin`.
 
 @group(1) @binding(0) var<uniform> rp: PhaseParams;
 
@@ -153,6 +155,11 @@ struct VgSeed {
 // a composed piece is tested as its whole plant (`job_instance`) and nothing below it is tested
 // against the frustum, its cone or depth. The cut (the error tests) and the thinning stay.
 override VGC_PLANT_ONLY: bool = false;
+
+// Whether a frame may have an instance shown in a pose. A constant of the traversal pipeline, because
+// what a pose asks of a cluster (its joints' matrices, the box around where they take it) holds
+// registers of every invocation, of a scene without a character too.
+override VGC_POSES: bool = true;
 
 const WG: u32 = 64u;
 const STACK_CAP: u32 = 1024u;
@@ -306,12 +313,14 @@ const SALT_SW: u32 = 0x51ed270bu;
 
 // Last frame's marks: the read-only snapshot, never written during the frame.
 fn hyst_test(key: u32) -> bool {
+    if (params.flags & VGC_FLAG_NO_HISTORY) != 0u { return false; }
     let bit = key & params.history_bits_mask;
     let w = hist_ro[bit >> 5u];
     return ((w >> (bit & 31u)) & 1u) != 0u;
 }
 
 fn hyst_mark(key: u32) {
+    if (params.flags & VGC_FLAG_NO_HISTORY) != 0u { return; }
     let bit = key & params.history_bits_mask;
     let word = params.hist_base + (bit >> 5u);
     let mask = 1u << (bit & 31u);
@@ -386,7 +395,8 @@ struct InstCtx {
     asset: u32,
     // The instance's first object row (its sections' rows follow).
     object_row: u32,
-    // Where a composed instance's part rows and ranks start (unused otherwise).
+    // Where a composed instance's part rows and ranks start; a skinned one's pose
+    // row in the first word (`vg_context_pose_row`). Unused otherwise.
     cref: VgComposedRef,
     // What names the instance in the hysteresis and visibility marks
     // (`inst_identity`).
@@ -479,6 +489,25 @@ fn ctx_unpack(id: u32, c: VgInstanceContext) -> InstCtx {
     return ic;
 }
 
+fn inst_skinned(flags: u32) -> bool { return VGC_POSES && (flags & VG_INST_SKINNED) != 0u; }
+
+// The sphere that holds a skinned instance posed: its object row's bounds. Read
+// where it is asked for, and the pose too: held in `InstCtx` they would take
+// registers of every invocation, of scenes without a character too.
+fn posed_sphere(ic: InstCtx) -> vec4<f32> {
+    let b = vgc_object(ctx_instance(ic), 0u).bounds;
+    return vec4<f32>(b[0], b[1], b[2], b[3]);
+}
+
+// Where an error of the instance's asset stored for sphere `s` is projected: `s`
+// placed by the instance. A pose takes what is in it elsewhere, so every error of
+// a skinned instance is projected at the sphere that holds it posed: one distance
+// for all of them, so the cut stays closed (`proj_err` grows with the error alone).
+fn error_sphere(ic: InstCtx, s: vec4<f32>) -> vec4<f32> {
+    if inst_skinned(ic.flags) { return posed_sphere(ic); }
+    return vec4<f32>((ic.m * vec4<f32>(s.xyz, 1.0)).xyz, s.w * ic.scale);
+}
+
 // The context of instance `id` as its instance job wrote it this frame. A row
 // no job wrote has no `VG_INST_ENABLED` (`vg_context_written`): its jobs do
 // nothing.
@@ -502,7 +531,7 @@ fn ctx_resolve(inst: VgInstance, row: StaticObjectRow) -> VgInstanceContext {
         vec4<f32>(t[2][0], t[2][1], t[2][2], t[2][3]),
         vec4<f32>(t[3][0], t[3][1], t[3][2], t[3][3]),
     );
-    var c = vg_context_of(inst, m, row.first_index, row.index_count);
+    var c = vg_context_of(inst, m, row.first_index, row.index_count, row.mesh_slot);
     if !cone_cull_allowed(m) {
         c.flags = c.flags & ~VG_INST_CONE_CULL;
     }
@@ -972,10 +1001,11 @@ fn tri_class(tris: u32) -> u32 {
 }
 
 // The raster of a cluster in `b` whose longest triangle edge is `edge`, both in
-// the world and with what a composed part may grow by. Software while no
+// the world and with what a composed part may grow by; no edge is over `longest`
+// however a pose stretches them. Software while no
 // triangle is wider on screen than `limit` (`sw_edge_px` of its surface): the software raster's cost is
 // the pixels of its triangles' boxes, the hardware one's the triangles.
-fn choose_bin(tris: u32, ic: InstCtx, b: VgBound, edge: f32, limit: f32, key: u32) -> u32 {
+fn choose_bin(tris: u32, ic: InstCtx, b: VgBound, edge: f32, longest: f32, limit: f32, key: u32) -> u32 {
     let hw_bin = tri_class(tris);
     if params.mode == VGC_MODE_FORCE_HW { return hw_bin; }
     let lock = (ic.flags >> VG_INST_TIER_SHIFT) & VG_INST_TIER_MASK;
@@ -985,8 +1015,9 @@ fn choose_bin(tris: u32, ic: InstCtx, b: VgBound, edge: f32, limit: f32, key: u3
     if view_clips() && bound_crosses(b, view_clip()) { return hw_bin; }
     let slope_px = 0.5 * max(cameras[0].proj[0][0] * f32(params.screen_width),
         cameras[0].proj[1][1] * f32(params.screen_height));
-    let edge_px = edge * bound_px_per_unit(b, cameras[0].view_proj, cameras[0].position_near.xyz,
+    let px_per_unit = bound_px_per_unit(b, cameras[0].view_proj, cameras[0].position_near.xyz,
         cameras[0].position_near.w, slope_px);
+    let edge_px = edge * px_per_unit;
     // Hysteresis: a cluster becomes software at `limit` (the stateless
     // rule) and one that was software last frame stays so until its edge
     // exceeds the threshold by `VGC_EDGE_HYST`.
@@ -998,7 +1029,7 @@ fn choose_bin(tris: u32, ic: InstCtx, b: VgBound, edge: f32, limit: f32, key: u3
     // A software kernel's thread walks one triangle's pixel box, so whatever
     // asked for it (a tier lock, a large edge setting) the edge is bounded.
     // Counted, so the cost of the bound is visible.
-    if !(edge_px <= VGC_SW_MAX_EDGE_PX) {
+    if !(longest * px_per_unit <= VGC_SW_MAX_EDGE_PX) {
         statx_add(VGC_STATX_SW_TOO_LARGE);
         return hw_bin;
     }
@@ -1152,9 +1183,14 @@ fn forced_level_draws(ic: InstCtx, row: u32, parent_error: f32, forced: u32) -> 
 // Whether a cluster of error `err` may ask for the finer page that replaces it (`ask_margin`).
 // What replaces it is where it is, to within its error; beside the near plane the spheres the
 // errors are projected from reach groups that lie wholly outside the view. A composed cluster's
-// box is not where its parts are drawn: it always asks.
+// box is not where its parts are drawn: it always asks. A skinned one asks where
+// its instance may.
 fn may_ask(cs: u32, ic: InstCtx, err: f32) -> bool {
     if params.ask_margin < 0.0 { return true; }
+    if inst_skinned(ic.flags) {
+        let posed = posed_sphere(ic);
+        return may_ask_within(bound_sphere(posed.xyz, posed.w), ic);
+    }
     let extent = vg_load_cluster_bounds(cs >> VG_PAGE_CLUSTER_SHIFT, cs & VG_PAGE_CLUSTER_MASK);
     return may_ask_within(bound_cluster(extent, ic.m, err * ic.scale), ic);
 }
@@ -1168,13 +1204,57 @@ fn may_ask_within(b: VgBound, ic: InstCtx) -> bool {
     return !(view_clips() && bound_outside(b, view_clip()));
 }
 
+// What cluster `c` (slot `cs`) of a skinned instance occupies in its pose.
+struct PosedCluster {
+    bound: VgBound,
+    // The most its joints stretch a length.
+    stretch: f32,
+    // Whether one joint moves all of it, by `m`: a rigid cluster under another
+    // matrix. (Else `m` is the instance's.)
+    rigid: bool,
+    m: mat4x4<f32>,
+}
+
+// A vertex is placed at a weighted mean of where each of its joints takes it, so the
+// cluster is inside the box around where each joint it lists takes its rest box. A joint
+// the pose does not have leaves it at rest (`vg_skin_blend`).
+fn posed_cluster(cs: u32, c: VgCluster, extent: VgClusterBounds, ic: InstCtx) -> PosedCluster {
+    let pose = vg_pose_of(ic.cref.parts);
+    if pose.joints == 0u || (c.flags & VG_CLUSTER_FLAG_SKINNED) == 0u {
+        return PosedCluster(bound_cluster(extent, ic.m, 0.0), ic.scale, true, ic.m);
+    }
+    let skin = vgd_skin(cs, c);
+    var out = PosedCluster(bound_sphere(vec3<f32>(0.0), 0.0), 0.0, skin.count == 1u, ic.m);
+    var lo = vec3<f32>(3.0e38);
+    var hi = vec3<f32>(-3.0e38);
+    // (A byte names a joint of the list.)
+    for (var i = 0u; i < min(skin.count, 256u); i++) {
+        let joint = vgd_skin_joint(skin, i);
+        var m = ic.m;
+        if joint < pose.joints { m = m * vg_rows_matrix(vg_joint_rows(pose.now, joint)); }
+        let b = bound_cluster(extent, m, 0.0);
+        out.stretch = max(out.stretch, vg_model_stretch(m));
+        if out.rigid {
+            out.bound = b;
+            out.m = m;
+            return out;
+        }
+        let half = abs(b.x) + abs(b.y) + abs(b.z);
+        lo = min(lo, b.c - half);
+        hi = max(hi, b.c + half);
+    }
+    out.bound = bound_aabb(lo, hi);
+    return out;
+}
+
 fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
     stat_add(VGC_STAT_CLUSTERS_TESTED);
     let c = vg_load_cluster(cs >> VG_PAGE_CLUSTER_SHIFT, cs & VG_PAGE_CLUSTER_MASK);
     // Where its error is projected: its group's sphere, several times larger
     // than the cluster, whose own box answers everything after the cut.
-    let cw = (ic.m * vec4<f32>(c.sphere.xyz, 1.0)).xyz;
-    let rw = c.sphere.w * ic.scale;
+    let sphere = error_sphere(ic, c.sphere);
+    let cw = sphere.xyz;
+    let rw = sphere.w;
     let s_px = proj_err(c.self_error * (ic.err_scale * ic.scale), cw, rw);
 
     // The cut: a cluster is drawn when its parent group is refined (the parent
@@ -1211,6 +1291,7 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
     }
     var draw = !self_refined || !kids_resident;
     let forced = forced_level_of(ic.flags);
+    let coarser = self_refined && forced == 0u;
     var fade = VGC_FADE_ALL;
     if params.level_fade > 0.0 && forced == 0u {
         // The finer side's share of this cluster's own group, and of the group that replaces it.
@@ -1241,8 +1322,24 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
     // (A composed cluster is first asked whether any of its parts is drawn.)
     if !composed && unseen_last_frame(cluster_key(ic.key, job, c)) && defer_job(job) { return; }
     let extent = vg_load_cluster_bounds(cs >> VG_PAGE_CLUSTER_SHIFT, cs & VG_PAGE_CLUSTER_MASK);
-    var b = bound_cluster(extent, ic.m, 0.0);
+    var b: VgBound;
     var edge = extent.max_edge * ic.scale;
+    // The longest a triangle edge can be: what a software kernel must be safe with.
+    var longest = 0.0;
+    // What the normal cone turns with, and whether it does.
+    var turned = ic.m;
+    var has_cone = (ic.flags & VG_INST_CONE_CULL) != 0u;
+    if inst_skinned(ic.flags) {
+        let posed = posed_cluster(cs, c, extent, ic);
+        b = posed.bound;
+        turned = posed.m;
+        has_cone = has_cone && posed.rigid && cone_cull_allowed(turned);
+        // Joints that part stretch the edges between their vertices, up to across the cluster.
+        edge = extent.max_edge * posed.stretch;
+        if !posed.rigid { longest = 2.0 * bound_radius(b); }
+    } else {
+        b = bound_cluster(extent, ic.m, 0.0);
+    }
     var first: VgComposedPart;
     if composed {
         // A composed cluster holds parts of a bundle at one level, each thinned
@@ -1255,10 +1352,11 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
         b = bound_cluster(extent, ic.m, growth);
         edge += 2.0 * growth;
     }
+    longest = max(longest, edge);
 
     // `VGC_PLANT_ONLY`: the plant was tested whole, its pieces are not.
     let tested = !(VGC_PLANT_ONLY && composed);
-    if tested && (ic.flags & VG_INST_CONE_CULL) != 0u {
+    if tested && has_cone {
         let cone = unpack4x8snorm(c.cone);
         // cone.w = cos(half-angle of the normal cone); 1.0 disables.
         var two_sided = false;
@@ -1267,7 +1365,7 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
             two_sided = (section_material_flags(ic, c.counts_material >> 16u) & MATERIAL_FLAG_DOUBLE_SIDED) != 0u;
         }
         if cone.w < 0.9999 && !two_sided {
-            let axis = normalize((ic.m * vec4<f32>(cone.xyz, 0.0)).xyz);
+            let axis = normalize((turned * vec4<f32>(cone.xyz, 0.0)).xyz);
             let dv = b.c - cameras[0].position_near.xyz;
             let sin_a = sqrt(max(1.0 - cone.w * cone.w, 0.0));
             if dot(dv, axis) >= sin_a * length(dv) + bound_radius(b) {
@@ -1306,15 +1404,17 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
     }
     let one_sided = (surface & (MATERIAL_FLAG_ALPHA_TEST | MATERIAL_FLAG_DOUBLE_SIDED)) == 0u;
     let limit = select(params.sw_edge_masked_px, params.sw_edge_px, one_sided);
-    let bin = surface_bin(choose_bin(triangles, ic, b, edge, limit, job_key(ic.key, job)), triangles, surface);
+    let bin = surface_bin(choose_bin(triangles, ic, b, edge, longest, limit, job_key(ic.key, job)), triangles, surface);
+    if coarser { statx_add(VGC_STATX_COARSER); }
     emit_cluster(inst, cs, bin, triangles, bound_px(b), fade);
 }
 
 // Whether the group `c` was simplified into is refined: `c` is too fine to be
 // replaced by its parent.
 fn parent_refines(c: VgCluster, ic: InstCtx) -> bool {
-    let pw = (ic.m * vec4<f32>(c.parent_sphere.xyz, 1.0)).xyz;
-    let prw = c.parent_sphere.w * ic.scale;
+    let sphere = error_sphere(ic, c.parent_sphere);
+    let pw = sphere.xyz;
+    let prw = sphere.w;
     let p_px = proj_err(c.parent_error * (ic.err_scale * ic.scale), pw, prw);
     var scale_p = 1.0;
     if p_px > ic.tau * params.tau_hold { scale_p = tile_scale(pw, prw); }
@@ -1356,7 +1456,8 @@ fn group_too_coarse(gref: VgGroupRef, c: VgCluster, ic: InstCtx) -> bool {
     // (Root clusters share no sphere.)
     if !(gref.min_self_error > 0.0) || c.parent_error >= INF_ERR { return false; }
     let err = gref.min_self_error * (ic.err_scale * ic.scale);
-    let b = bound_sphere((ic.m * vec4<f32>(c.parent_sphere.xyz, 1.0)).xyz, c.parent_sphere.w * ic.scale);
+    let sphere = error_sphere(ic, c.parent_sphere);
+    let b = bound_sphere(sphere.xyz, sphere.w);
     let px = proj_err(err, b.c, -b.r);
     if !(px > ic.tau) { return false; }
     let tau = ic.tau * tile_scale_within(b);
@@ -1483,8 +1584,8 @@ fn root_leaf_ok(inst_ctx: InstCtx, leaf1: u32) -> bool {
     let k = inst_ctx.err_scale * inst_ctx.scale;
     for (var i = 0u; i < count; i++) {
         let c = vg_load_cluster(slot, first + i);
-        let cw = (inst_ctx.m * vec4<f32>(c.sphere.xyz, 1.0)).xyz;
-        if proj_err(c.self_error * k, cw, c.sphere.w * inst_ctx.scale) > inst_ctx.tau * params.tau_hold { return false; }
+        let sphere = error_sphere(inst_ctx, c.sphere);
+        if proj_err(c.self_error * k, sphere.xyz, sphere.w) > inst_ctx.tau * params.tau_hold { return false; }
     }
     return true;
 }
@@ -1622,8 +1723,9 @@ fn job_instance(job: vec2<u32>) {
 
     let bound = instance_bound(root);
     if bound.w >= 0.0 {
-        var cw = (ic.m * vec4<f32>(bound.xyz, 1.0)).xyz;
-        var rw = bound.w * ic.scale;
+        let sphere = error_sphere(ic, bound);
+        var cw = sphere.xyz;
+        var rw = sphere.w;
         if VGC_PLANT_ONLY && composed && b[3] > 0.0 {
             // The plant's sphere (its row's bounds): grown to hold the plant's box (radius and half
             // height both at the sphere's radius) and what the thinning may enlarge its parts by.
@@ -1632,7 +1734,7 @@ fn job_instance(job: vec2<u32>) {
             rw = rw + PLANT_GROWTH_PX / max(proj_err(1.0, cw, rw), 1.0e-6);
         }
         var whole: VgBound;
-        if composed {
+        if composed || inst_skinned(ic.flags) {
             whole = bound_sphere(cw, rw);
         } else {
             whole = instance_box(root, ic.m);
@@ -1680,8 +1782,9 @@ fn job_asset_item(job: vec2<u32>) {
     let child = vg_nodes[parent].children[slot];
     if child == VG_NODE_INVALID { return; }
     let sph = vg_nodes[parent].spheres[slot];
-    let cw = (ic.m * vec4<f32>(sph.xyz, 1.0)).xyz;
-    let rw = sph.w * ic.scale;
+    let sphere = error_sphere(ic, sph);
+    let cw = sphere.xyz;
+    let rw = sphere.w;
     // Enter only while something below may still need drawing, against the
     // smallest threshold a group below may be held at (hysteresis).
     let mpe = vg_nodes[parent].max_parent_error[slot];
@@ -1694,7 +1797,9 @@ fn job_asset_item(job: vec2<u32>) {
         stat_add(VGC_STAT_CULLED_SSE);
         return;
     }
-    if !(VGC_PLANT_ONLY && (ic.flags & VG_INST_COMPOSED) != 0u) {
+    // (A node's box is that of the rest pose: a skinned instance's job tested the whole of
+    // it, and its clusters are tested as its pose has them.)
+    if !(VGC_PLANT_ONLY && (ic.flags & VG_INST_COMPOSED) != 0u) && !inst_skinned(ic.flags) {
         // The parts of a composed instance are enlarged by an amount only its
         // clusters know, so there the sphere, much the larger, stands in.
         var bound: VgBound;
@@ -1799,27 +1904,52 @@ fn cs_tiles(@builtin(global_invocation_id) gid: vec3<u32>) {
     atomicStore(&state[tile_word(t, VGC_TW_STEP)], step);
 }
 
-// One thread, frame start: the traversal starts from the instance tree's root,
-// if the run has a tree, and from every live seeded instance (a spatial query's
-// result). The seeded ones are already in place: the queue starts with that many
-// slots taken, which stand for the rows themselves (`queue_seeds`), so nothing
-// is written or reserved an instance and its first read is its own job's. A
-// disabled row's job ends at its flags.
+// The levels of the instance tree the traversal starts below: a path a thread
+// (`WG` = 1 << 6). The smallest queue holds them all (256 entries, `VgCullCore`).
+const START_LEVELS: u32 = 6u;
+var<workgroup> wg_started: atomic<u32>;
+
+// Frame start: the traversal starts from the instance tree, if the run has one,
+// and from every live seeded instance (a spatial query's result). The seeded
+// ones are already in place: the queue starts with that many slots taken, which
+// stand for the rows themselves (`queue_seeds`), so nothing is written or
+// reserved an instance and its first read is its own job's. A disabled row's job
+// ends at its flags.
 //
 // The rows are the ones live this frame (`vg_seed.live`: what the instances'
 // producer wrote, never the buffer's capacity). A row past them is not read: it
 // may hold another frame's instance.
-@compute @workgroup_size(1)
-fn cs_seed() {
+//
+// Of the tree it queues the nodes `START_LEVELS` below the root, untested, one a
+// thread, and the leaves above them. A wave tests 64 jobs as fast as one, so
+// starting from the root would spend that many waves of the whole dispatch on
+// finding work for the first workgroup alone.
+@compute @workgroup_size(64)
+fn cs_seed(@builtin(local_invocation_index) lid: u32) {
     if params.mode == VGC_MODE_OFF { return; }
-    var n = queue_seeds(0u);
+    if lid == 0u { atomicStore(&wg_started, 0u); }
+    workgroupBarrier();
+    let seeds = queue_seeds(0u);
     if vg_gcbvh_header.node_count != 0u && vg_gcbvh_header.root_node != VG_BVH_INVALID && vg_seed.first != 0u {
-        queue_put(0u, n, vec2<u32>(0u, vg_gcbvh_header.root_node));
-        n += 1u;
+        var node = vg_gcbvh_header.root_node;
+        // The thread's path, a child a bit. A leaf above the last level is met by several
+        // threads: it belongs to the one with no bits left.
+        var path = lid;
+        for (var level = 0u; level < START_LEVELS; level++) {
+            let n = vg_gcbvh_nodes[node];
+            if vg_bvh_is_leaf(n) { break; }
+            node = vg_bvh_child(n, path & 1u);
+            path >>= 1u;
+        }
+        if path == 0u { queue_put(0u, seeds + atomicAdd(&wg_started, 1u), vec2<u32>(0u, node)); }
     }
-    atomicStore(&state[VGC_ST_Q_TAIL], n);
-    atomicStore(&state[VGC_ST_Q_AVAIL], n);
-    atomicStore(&state[VGC_ST_OUTSTANDING], n);
+    workgroupBarrier();
+    if lid == 0u {
+        let n = seeds + atomicLoad(&wg_started);
+        atomicStore(&state[VGC_ST_Q_TAIL], n);
+        atomicStore(&state[VGC_ST_Q_AVAIL], n);
+        atomicStore(&state[VGC_ST_OUTSTANDING], n);
+    }
 }
 
 // One thread, late phase start: the early phase's deferred jobs (queue 1) are
@@ -1841,7 +1971,7 @@ fn cs_phase_init() {
 // them, so a claim of one (a stock of one a workgroup) runs a whole wave for
 // one test; a claim is backlog / workgroups, so this is also about how many
 // jobs an idle workgroup gets when work is scarce.
-const SHARE_STOCK: u32 = 8u;
+const SHARE_STOCK: u32 = 32u;
 
 // Thread 0's plan for the next wave (see `Wave`). `holding` says this
 // workgroup is counted in `outstanding` (it holds work); `idle` and `worked`
@@ -1862,14 +1992,16 @@ fn wave_plan(q: u32, holding: ptr<function, bool>, idle: ptr<function, u32>, wor
     if size > 0u {
         *worked += 1u;
         // Work sharing: while the queue is short of its stock (some workgroups
-        // may be starving), give away half of what exceeds one wave, no more
-        // than is missing, from the deque bottom: the oldest, coarsest jobs,
-        // whose subtrees are the largest (work stealing's split).
+        // may be starving), give away what exceeds one wave, no more than is
+        // missing, from the deque bottom: the oldest, coarsest jobs, whose
+        // subtrees are the largest. All of it: what this workgroup keeps beyond
+        // its next wave runs a wave later at the earliest, and any workgroup
+        // without work runs it sooner.
         if size > WG + 1u {
             let stock = params.max_groups * SHARE_STOCK;
             let backlog = queue_backlog(q);
             if backlog < stock {
-                let dst = queue_reserve(q, min((size - WG) / 2u, stock - backlog));
+                let dst = queue_reserve(q, min(size - WG, stock - backlog));
                 w.share_n = dst.y;
                 w.share_src = bot;
                 w.share_dst = dst.x;
@@ -2010,6 +2142,11 @@ fn cs_traverse(@builtin(local_invocation_index) lid: u32) {
         if lid == 0u { atomicStore(&wg_emit_n, 0u); }
         if lid < VGC_BIN_COUNT { atomicStore(&wg_bin_n[lid], 0u); }
         if lid < TILE_SLOTS { tile_flush(lid); }
+    }
+    if lid == 0u && (params.flags & VGC_FLAG_STATS) != 0u && rp.phase == 0u {
+        p_statx[VGC_STATX_WAVES_WORKED] = worked;
+        p_statx[VGC_STATX_WAVES_IDLE] = idle;
+        atomicMax(&state[VGC_ST_STATX + VGC_STATX_WAVES_LONGEST], worked + idle);
     }
     stats_flush();
 }
