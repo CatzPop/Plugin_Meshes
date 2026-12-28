@@ -31,7 +31,9 @@ fn part(n: u32, k: u32) -> u32 {
 @compute @workgroup_size(64)
 fn cs_slice(@builtin(global_invocation_id) id: vec3<u32>) {
     let record = id.x;
-    if record >= params.records {
+    // Several lists can share one set of parameters (the offered sources'):
+    // each also ends where its own buffers do.
+    if record >= params.records || record >= arrayLength(&draws) || record >= arrayLength(&sliced) {
         return;
     }
     var draw = draws[record];

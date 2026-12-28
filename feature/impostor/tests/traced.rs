@@ -106,6 +106,18 @@ fn crown(device: &wgpu::Device, queue: &wgpu::Queue, seed: u32, tall: f32) -> Im
     leaves(device, queue, seed, tall, 900)
 }
 
+/// The corners of [`leaves`]' triangles, three each, from draws in -1..1.
+fn leaf_triangles(next: &mut impl FnMut() -> f32, tall: f32, count: usize) -> Vec<Vec3> {
+    let mut positions = Vec::new();
+    for _ in 0..count {
+        let a = Vec3::new(next(), next() * tall + tall + 0.5, next());
+        let b = a + Vec3::new(next(), next(), next()) * 0.25;
+        let c = a + Vec3::new(next(), next(), next()) * 0.25;
+        positions.extend([a, b, c]);
+    }
+    positions
+}
+
 /// A crown of `count` small triangles above a ground point.
 fn leaves(
     device: &wgpu::Device,
@@ -116,16 +128,11 @@ fn leaves(
 ) -> Impostor {
     let mut state = seed;
     let mut next = move || random(&mut state) * 2.0 - 1.0;
-    let mut positions = Vec::new();
-    let mut normals = Vec::new();
-    for _ in 0..count {
-        let a = Vec3::new(next(), next() * tall + tall + 0.5, next());
-        let b = a + Vec3::new(next(), next(), next()) * 0.25;
-        let c = a + Vec3::new(next(), next(), next()) * 0.25;
-        let n = (b - a).cross(c - a).normalize_or(Vec3::Y);
-        positions.extend([a, b, c]);
-        normals.extend([n; 3]);
-    }
+    let positions = leaf_triangles(&mut next, tall, count);
+    let normals: Vec<Vec3> = positions
+        .chunks_exact(3)
+        .flat_map(|t| [(t[1] - t[0]).cross(t[2] - t[0]).normalize_or(Vec3::Y); 3])
+        .collect();
     let uvs = vec![Vec2::ZERO; positions.len()];
     let indices: Vec<u32> = (0..positions.len() as u32).collect();
     let tangents = vec![Vec4::ZERO; positions.len()];
@@ -288,6 +295,8 @@ struct Rig {
     io_layout: wgpu::BindGroupLayout,
     pipelines: [wgpu::ComputePipeline; 2],
     column: wgpu::ComputePipeline,
+    /// `brute` with `TRACED_ONCE` (`impostors.traced_coverage_once`).
+    brute_once: wgpu::ComputePipeline,
     sampler: wgpu::Sampler,
     views: Vec<wgpu::TextureView>,
 }
@@ -448,6 +457,17 @@ impl Rig {
         };
         let pipelines = ["grid", "brute"].map(pipeline);
         let column = pipeline("column");
+        let brute_once = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("brute once"),
+            layout: Some(&layout),
+            module: &module,
+            entry_point: Some("brute"),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &[("TRACED_ONCE", 1.0)],
+                ..Default::default()
+            },
+            cache: None,
+        });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
@@ -476,6 +496,7 @@ impl Rig {
             io_layout,
             pipelines,
             column,
+            brute_once,
             sampler,
             views,
         };
@@ -930,4 +951,105 @@ fn the_coarse_map_holds_what_every_caster_stops_of_its_sun_lines() {
     let row: CoarseSunFrame =
         bytemuck::pod_read_unaligned(bytemuck::cast_slice(&read(&rig.device, &rig.queue, &frame)));
     assert_eq!(row.toward[3], 0.0);
+}
+
+/// Whether the ray from `from` towards `toward` meets any of the triangles.
+fn blocked(triangles: &[Vec3], from: Vec3, toward: Vec3) -> bool {
+    triangles.chunks_exact(3).any(|t| {
+        let (e1, e2) = (t[1] - t[0], t[2] - t[0]);
+        let p = toward.cross(e2);
+        let det = e1.dot(p);
+        if det.abs() < 1e-9 {
+            return false;
+        }
+        let s = from - t[0];
+        let u = s.dot(p) / det;
+        let q = s.cross(e1);
+        let v = toward.dot(q) / det;
+        u >= 0.0 && v >= 0.0 && u + v <= 1.0 && e2.dot(q) / det > 0.0
+    })
+}
+
+/// The sun reaching the ground under an open crown, against the rays through
+/// its triangles. Deciding at every layer of the crown's depth counts the
+/// view's coverage, which is already the whole depth's, several times over: a
+/// ray that crosses the whole box counts it once, with or without
+/// `impostors.traced_coverage_once`, which is for receivers inside the crown.
+#[test]
+fn a_crown_lets_the_sun_through_to_the_ground_as_its_leaves_do() {
+    const SEED: u32 = 5;
+    const TALL: f32 = 1.0;
+    const COUNT: usize = 300;
+    let one = |impostors: &[Impostor]| {
+        let desc = &impostors[0].desc;
+        let mut data: GpuInstanceData = bytemuck::Zeroable::zeroed();
+        data.model = Mat4::IDENTITY.to_cols_array();
+        data.prev_model = data.model;
+        for c in 0..3 {
+            data.normal_mat[4 * c + c] = 1.0;
+        }
+        data.bounds = [desc.center.x, desc.center.y, desc.center.z, desc.radius];
+        data.flags = CASTS_SHADOW | IMPOSTOR | IMPOSTOR_READY;
+        Scene {
+            instances: vec![data],
+            representation: vec![REPRESENTATION_IMPOSTOR | REPRESENTATION_IMPOSTOR_FIRST],
+            expected: [1, 0, 0],
+        }
+    };
+    let Some((mut rig, _)) = Rig::new(|d, q| vec![leaves(d, q, SEED, TALL, COUNT)], one) else {
+        return;
+    };
+    let toward = Vec3::new(0.3, 1.0, 0.2).normalize();
+    rig.build(toward);
+
+    let mut state = SEED;
+    let triangles = leaf_triangles(&mut || random(&mut state) * 2.0 - 1.0, TALL, COUNT);
+    // Ground receivers whose sun lines cross the middle of the crown.
+    let centre = Vec3::new(0.0, TALL + 0.5, 0.0);
+    let right = toward.cross(Vec3::Z).normalize();
+    let up = right.cross(toward);
+    let mut points = Vec::new();
+    let mut through = 0.0;
+    for y in 0..32 {
+        for x in 0..32 {
+            let across = |i: i32| (i as f32 + 0.5) / 32.0 * 1.4 - 0.7;
+            let q = centre + right * across(x) + up * across(y);
+            let p = q + toward * ((-0.5 - q.y) / toward.y);
+            points.push([p.x, p.y, p.z, 0.005]);
+            through += f32::from(u8::from(!blocked(&triangles, p, toward)));
+        }
+    }
+    through /= points.len() as f32;
+
+    let lit = |pipeline: &wgpu::ComputePipeline, points: &[[f32; 4]]| {
+        let rows = rig.run(pipeline, points);
+        let open: u32 = rows.chunks_exact(4).map(|r| 16 - r[0].count_ones()).sum();
+        let steps: u32 = rows.chunks_exact(4).map(|r| r[3] >> 1).sum();
+        (open as f32 / (16 * points.len()) as f32, steps)
+    };
+    let (ground, ground_steps) = lit(&rig.pipelines[1], &points);
+    let (once, once_steps) = lit(&rig.brute_once, &points);
+    eprintln!("sun through the crown: rays {through:.3}, traced {ground:.3}, set once {once:.3}");
+    assert!(through > 0.1 && through < 0.8, "an open crown: {through}");
+    assert_eq!(
+        (ground, ground_steps),
+        (once, once_steps),
+        "from the ground"
+    );
+    assert!(
+        (ground - through).abs() < 0.5 * through,
+        "rays {through}, traced {ground}"
+    );
+
+    // From inside the crown only part of its depth is towards the sun: the
+    // layers still shade, and the setting still takes them away.
+    let inside: Vec<[f32; 4]> = (0..256)
+        .map(|i| {
+            let across = |i: u32| (i as f32 + 0.5) / 16.0 - 0.5;
+            [across(i % 16), TALL, across(i / 16), 0.005]
+        })
+        .collect();
+    let (layered, _) = lit(&rig.pipelines[1], &inside);
+    let (counted_once, _) = lit(&rig.brute_once, &inside);
+    assert!(layered < counted_once, "inside: {layered} {counted_once}");
 }

@@ -86,6 +86,8 @@ pub struct MeshesHostPart {
     /// The share of the display's resolution the renderer's frames have, as it was last seen:
     /// what the Clade sizes are converted by.
     render_scale: f32,
+    /// Where the camera was at the last published frame (world space).
+    eye: glam::DVec3,
     /// What the Problems panel says about the settings.
     findings: crate::settings_findings::SettingsFindings,
     /// Virtual geometry's loaded detail beside its limit.
@@ -102,6 +104,16 @@ pub struct MeshesHostPart {
     /// Microseconds the last frame's impostor sync and virtual-geometry sync
     /// took, reported with the frame's statistics.
     sync_micros: [u64; 2],
+    /// A frame between [`RenderHostPart::publish_frame`] and
+    /// [`RenderHostPart::finish_publishing`].
+    publishing: Option<Publishing>,
+}
+
+/// What `publish_frame` recorded so far (skinning, bottom levels), and what
+/// the ray-traced scene took of it.
+struct Publishing {
+    encoder: wgpu::CommandEncoder,
+    ray_time: std::time::Duration,
 }
 
 enum RayScene {
@@ -123,6 +135,7 @@ impl MeshesHostPart {
             plants: Default::default(),
             settings_override: None,
             render_scale: 1.0,
+            eye: glam::DVec3::ZERO,
             findings: Default::default(),
             detail: Default::default(),
             lod_findings: Default::default(),
@@ -130,6 +143,7 @@ impl MeshesHostPart {
             expected_geometry: Default::default(),
             skin_cache: None,
             sync_micros: [0; 2],
+            publishing: None,
         }
     }
 
@@ -192,6 +206,16 @@ pub fn virtual_geometry_runtime(
     renderer
         .host_part::<MeshesHostPart>()
         .map(|part| part.virtual_geometry_runtime())
+}
+
+/// How many of `renderer`'s mesh objects draw as composed plants (`clade.mesh_objects`). Tests
+/// and tools.
+pub fn mesh_plants_named(
+    renderer: &engine_backend::subsystems::render::helio_renderer::HelioRenderer,
+) -> usize {
+    renderer
+        .host_part::<MeshesHostPart>()
+        .map_or(0, |part| part.plants.table().named())
 }
 
 /// `renderer`'s impostor atlases, once it is built.
@@ -382,7 +406,17 @@ impl RenderHostPart for MeshesHostPart {
         }
         {
             profiling::profile_scope!("plant_objects.sync");
-            self.plants.sync(scene, clade.enabled && clade.mesh_objects);
+            // Half of what one cluster bin of the run holds, as for stored plants: the rest is
+            // left for detail, so the cut can always come back under it.
+            let capacity =
+                helio_pass_vg::run_cluster_capacity(&self.virtual_geometry.runtime().settings());
+            self.plants.sync(
+                scene,
+                clade.enabled && clade.mesh_objects,
+                &self.owned_geometry,
+                capacity / 2,
+                self.eye,
+            );
         }
         {
             profiling::profile_scope!("instanced_meshes.sync");
@@ -418,6 +452,9 @@ impl RenderHostPart for MeshesHostPart {
         camera: Option<&helio::Camera>,
     ) {
         self.render_scale = renderer.render_scale();
+        if let Some(camera) = camera {
+            self.eye = camera.eye;
+        }
         if self.instanced.takes_rebuild() | self.plants.takes_rebuild() {
             renderer.request_graph_rebuild();
         }
@@ -463,13 +500,43 @@ impl RenderHostPart for MeshesHostPart {
             profiling::profile_scope!("skin_cache.update");
             skins.update(&scene.world, view.as_ref(), &queue, &mut encoder)
         };
+        let mut ray_time = std::time::Duration::ZERO;
+        if let RayScene::Ready(rays) = &mut self.ray_scene {
+            profiling::profile_scope!("ray_scene.prepare");
+            let started = std::time::Instant::now();
+            rays.set_instance_sets(self.instanced.ray_sets());
+            rays.set_opaque_glass_shadows(transparency_settings().opaque_shadows);
+            rays.prepare(
+                &scene.world,
+                renderer.world_origin(),
+                camera.map_or(renderer.world_origin(), |camera| camera.eye),
+                settings,
+                skins,
+                &skin_frame,
+                &mut encoder,
+            );
+            ray_time = started.elapsed();
+        }
+        self.publishing = Some(Publishing { encoder, ray_time });
+    }
+
+    fn finish_publishing(&mut self, renderer: &mut helio::Renderer) {
+        let Some(Publishing {
+            mut encoder,
+            mut ray_time,
+        }) = self.publishing.take()
+        else {
+            return;
+        };
         let stats = renderer.frame_stats().clone();
-        skins.report(&stats);
+        if let Some(skins) = &self.skin_cache {
+            skins.report(&stats);
+        }
         self.impostors.report(&stats);
         self.instanced.report(&stats);
         #[cfg(feature = "prepare")]
         self.loading.follow(self.virtual_geometry.loading_meshes(), std::time::Instant::now());
-        self.detail.update(self.virtual_geometry.runtime(), &device, &stats);
+        self.detail.update(self.virtual_geometry.runtime(), renderer.device(), &stats);
         let geometry = self.virtual_geometry.geometry_bytes();
         stats.add_named(helio_mesh_api::stats::VG_FALLBACK_BYTES, geometry.fallback);
         stats.add_named(helio_mesh_api::stats::VG_CLASSIC_BYTES, geometry.classic);
@@ -484,30 +551,18 @@ impl RenderHostPart for MeshesHostPart {
             self.sync_micros[1],
         );
         if let RayScene::Ready(rays) = &mut self.ray_scene {
-            profiling::profile_scope!("ray_scene.prepare");
+            profiling::profile_scope!("ray_scene.record");
             let started = std::time::Instant::now();
-            rays.set_instance_sets(self.instanced.ray_sets());
-            rays.set_opaque_glass_shadows(transparency_settings().opaque_shadows);
-            rays.prepare(
-                &scene.world,
-                renderer.world_origin(),
-                camera.map_or(renderer.world_origin(), |camera| camera.eye),
-                settings,
-                skins,
-                &skin_frame,
-                &mut encoder,
-                &stats,
-            );
+            rays.record(&mut encoder, &stats);
+            ray_time += started.elapsed();
             stats.add_named(
                 helio_mesh_api::stats::CPU_RAY_SCENE_PREPARE_US,
-                started.elapsed().as_micros() as u64,
+                ray_time.as_micros() as u64,
             );
         }
-        {
-            // The acceleration structure builds are encoded here.
-            profiling::profile_scope!("meshes publish: finish");
-            renderer.submit_with_frame(encoder.finish());
-        }
+        // Finished beside the frame's recording: the acceleration structures'
+        // builds are encoded there.
+        renderer.submit_with_frame(encoder);
         if let RayScene::Ready(rays) = &self.ray_scene {
             if let Some(scene_rays) = rays.scene_rays() {
                 renderer

@@ -279,9 +279,8 @@ fn a_crown_under_the_sun_as_triangles_and_as_an_atlas() {
             }
             println!();
             if level == 0 {
-                // With the crown's lobe the atlas loses no direct light. Its normals
-                // alone lean towards the views, being one mean a texel: 1.19 with the
-                // sun behind the camera, 0.95 to the side, 0.88 behind the tree.
+                // With the crown's lobe the atlas loses no direct light, and its
+                // normals alone light about as the leaves' do.
                 assert!(lobes > 1.05, "{name}: {lobes}");
                 assert!(
                     (0.85..1.25).contains(&normals_as_leaves),
@@ -693,6 +692,127 @@ fn contact_shadows_on_the_crown_as_triangles_and_as_an_atlas() {
                 lit_a / lit_t,
             );
             assert!(lit_a / lit_t > 1.1, "{name}: {}", lit_a / lit_t);
+        }
+    }
+}
+
+/// A leaf that lets nothing through: a crown texel without transmission has no broad lobe either.
+fn opaque(cos: f32) -> f32 {
+    ALBEDO * cos.max(0.0)
+}
+
+/// The offset of the sun's traced shadow ray from a surface 100 m away (`scene_surface_offset`:
+/// 2 mm, plus 4e-6 of the position, plus a hundredth of the pixel's 8 cm).
+const RAY_OFFSET: f32 = 0.003;
+
+/// Pulsar-Native#2216: the sun as the engine shadows it by default, a ray from each pixel against
+/// the meshes themselves. A mesh drawn as an impostor is still its triangles to the rays, so the
+/// atlas's points are shadowed by the leaves they stand for.
+///
+/// What it finds: without the shadow the atlas gives opaque leaves the light of the triangles, since
+/// the normal comes from the texel that was hit. With leaves that let light through, the crown's
+/// lobe hides the loss to the shadow. With leaves that let none through, the atlas at its finest
+/// level takes about a tenth to a quarter less direct light than the triangles. The coarser levels
+/// lose less, their points standing nearer the crown's surface.
+///
+/// `cargo test -p helio-impostor-bake --release --test crown_light traced_sun -- --nocapture`
+#[test]
+fn traced_sun_on_opaque_and_on_thin_leaves() {
+    let (positions, normals, indices) = crown();
+    let uvs = vec![Vec2::ZERO; positions.len()];
+    let tangents = vec![Vec4::ZERO; positions.len()];
+    let materials = vec![0; indices.len() / 3];
+    let mesh = Mesh {
+        positions: &positions,
+        normals: &normals,
+        uvs: &uvs,
+        tangents: &tangents,
+        indices: &indices,
+        materials: &materials,
+    };
+    let bvh = Bvh::new(&positions, &indices);
+    let plan = plan(&mesh, &BakeOptions::default()).unwrap();
+    let elevation = 10f32.to_radians();
+    let eye = Vec3::new(
+        0.35f32.sin() * elevation.cos(),
+        elevation.sin(),
+        0.35f32.cos() * elevation.cos(),
+    );
+    let impostor = bake(&plan, &bvh, &normals, &indices, &[eye]);
+    let bounds = frame_bounds(&impostor);
+    let view = View {
+        direction: eye,
+        size: 80,
+    };
+    let mut state = 3u32;
+    let rays: Vec<(Vec3, Vec3, [f32; 4])> = (0..view.size * view.size)
+        .map(|p| {
+            let jitter = Vec2::new(random(&mut state), random(&mut state));
+            let (origin, direction) = view_ray(&view, &impostor, p, jitter);
+            let xi = std::array::from_fn(|_| random(&mut state));
+            (origin, direction, xi)
+        })
+        .collect();
+    let triangles: Vec<Seen> = rays
+        .iter()
+        .filter_map(|&(origin, direction, _)| {
+            let hit = bvh.intersect(origin, direction, 0.0, f32::INFINITY, u32::MAX)?;
+            let n = normals[indices[hit.triangle as usize * 3] as usize];
+            Some(Seen {
+                at: origin + direction * hit.t,
+                normal: if n.dot(eye) < 0.0 { -n } else { n },
+                triangle: hit.triangle,
+            })
+        })
+        .collect();
+    for level in 0..3 {
+        let atlas: Vec<Seen> = rays
+            .iter()
+            .filter_map(|&(origin, direction, xi)| {
+                let s = sample(
+                    &impostor,
+                    &bounds,
+                    level,
+                    Reconstruction::Stochastic,
+                    origin,
+                    direction,
+                    xi,
+                )?;
+                Some(Seen {
+                    at: origin + direction * s.t,
+                    normal: s.normal,
+                    triangle: u32::MAX,
+                })
+            })
+            .collect();
+        for (name, azimuth) in [
+            ("behind the camera", 25.0f32),
+            ("to the side", 90.0),
+            ("behind the tree", 155.0),
+        ] {
+            let (a, e) = (0.35 + azimuth.to_radians(), 45f32.to_radians());
+            let sun = Vec3::new(a.sin() * e.cos(), e.sin(), a.cos() * e.cos());
+            let of_triangles = visibility(&bvh, &triangles, sun, RAY_OFFSET);
+            let of_atlas = visibility(&bvh, &atlas, sun, RAY_OFFSET);
+            let ratio = |of_leaf: fn(f32) -> f32, of_texel: fn(f32) -> f32| {
+                mean(&atlas, sun, of_texel, Some(&of_atlas))
+                    / mean(&triangles, sun, of_leaf, Some(&of_triangles))
+            };
+            let (thin, solid) = (ratio(leaf, crown_texel), ratio(opaque, opaque));
+            let unshadowed = mean(&atlas, sun, opaque, None) / mean(&triangles, sun, opaque, None);
+            println!(
+                "level {level}, sun {name}: atlas/triangles: thin leaves {thin:.2}, opaque leaves {solid:.2} ({unshadowed:.2} unshadowed)"
+            );
+            if level == 0 {
+                assert!((0.9..1.25).contains(&thin), "{name}: {thin}");
+                // The normals are the leaves': blended ones gave too much or too little here.
+                assert!((0.9..1.2).contains(&unshadowed), "{name}: {unshadowed}");
+                if azimuth > 45.0 {
+                    // Darker than the triangles, and the ray's shadow is part of it.
+                    assert!(solid < 0.9, "{name}: {solid}");
+                    assert!(solid < 0.95 * unshadowed, "{name}: {solid}, {unshadowed}");
+                }
+            }
         }
     }
 }

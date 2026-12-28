@@ -20,6 +20,13 @@ const TRACED_LAYER: f32 = 0.12;
 const TRACED_MAX_STEPS: u32 = 40u;
 const TRACED_REFINE_STEPS: u32 = 5u;
 const TRACED_ALL: u32 = 0xffffu;
+// `impostors.traced_coverage_once`. A view's coverage is what its whole depth
+// covers, not one layer's: a march that decides again at every layer counts a
+// crown several times over, and lets far too little light through it. A ray
+// that crosses a caster's whole box therefore always decides once; this is for
+// receivers inside the box (a crown's own), which have only part of that depth
+// towards the sun and keep the layers unless it is set.
+override TRACED_ONCE: bool = false;
 // Coverage below this is empty.
 const TRACED_EMPTY: f32 = 0.02;
 // A lookup's work is bounded whatever its cell holds: a cell's list is bounded
@@ -92,9 +99,14 @@ fn traced_stopped(coverage: f32, offset: f32) -> u32 {
 // short of `origin`, adding the rays it stops to `ray`. The receiver's own
 // surface is not an occluder: seen from the sun's view a lit leaf is its own
 // front, and an atlas's views disagree on its depth by texels, so a march
-// that ran on to the receiver shadowed every sunlit crown.
+// that ran on to the receiver shadowed every sunlit crown. With
+// `TRACED_ONCE`, or a receiver outside the box, the first decision is the
+// crown's only one.
 fn traced_march(slot: u32, level: u32, origin: vec3<f32>, toward: vec3<f32>, skip: f32, xi: vec2<f32>, ray: ptr<function, TracedRay>) {
     var range = impostor_box_range(origin, toward);
+    // The whole box lies towards the sun: the ray crosses all the depth the
+    // view's coverage was taken over.
+    let once = TRACED_ONCE || range.x > skip;
     range.x = max(range.x, skip);
     if !(range.x < range.y) {
         return;
@@ -125,6 +137,9 @@ fn traced_march(slot: u32, level: u32, origin: vec3<f32>, toward: vec3<f32>, ski
         } else if inside || i == 0u {
             if solid && i == 0u {
                 next_layer = s.z - TRACED_LAYER;
+                if once {
+                    coverage = at.x;
+                }
             }
             inside = solid;
             previous = t;
@@ -154,7 +169,7 @@ fn traced_march(slot: u32, level: u32, origin: vec3<f32>, toward: vec3<f32>, ski
             }
             (*ray).mask |= traced_stopped(coverage, xi.y + layer * 0.6180339887);
             layer += 1.0;
-            if (*ray).mask == TRACED_ALL {
+            if once || (*ray).mask == TRACED_ALL {
                 return;
             }
         }
@@ -191,7 +206,10 @@ fn traced_local(slot: u32, local: vec3<f32>, along: vec3<f32>, footprint: f32, x
     // The ray leaves the receiver by 5 cm and a quarter pixel (in metres,
     // `footprint`), and a texel of the level marched (mesh units).
     let texel = 2.0 * impostor.radius / f32(impostor.square) * f32(1u << level);
-    let skip = (0.05 + 0.25 * footprint) * scale + texel;
+    // One decision a crown needs no such room: the receivers' start offsets
+    // keep a leaf off itself, and leaving out the leaves just above a receiver
+    // gave a crown more sun than rays do.
+    let skip = select((0.05 + 0.25 * footprint) * scale + texel, 0.0, TRACED_ONCE);
     traced_march(slot, level, local, along / scale, skip, xi.xy, ray);
 }
 

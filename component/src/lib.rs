@@ -57,6 +57,7 @@ pub mod components;
 mod cut_out_micromaps;
 #[cfg(feature = "gpu")]
 mod detail_memory;
+mod entity_map;
 #[cfg(feature = "gpu")]
 mod expected_geometry;
 #[cfg(feature = "gpu")]
@@ -108,10 +109,13 @@ pub mod mesh_spatial;
 #[cfg(feature = "gpu")]
 pub mod mesh_tiling;
 #[cfg(feature = "gpu")]
+mod set_shadow_proxy;
+#[cfg(feature = "gpu")]
 pub mod owned_composed_host;
 #[cfg(feature = "gpu")]
 pub mod owned_geometry_host;
 /// Mesh objects drawn as composed plants.
+#[cfg(feature = "gpu")]
 pub mod plant_objects_host;
 #[cfg(feature = "gpu")]
 pub mod ray_scene;

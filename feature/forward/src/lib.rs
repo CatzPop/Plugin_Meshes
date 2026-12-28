@@ -434,6 +434,14 @@ impl RenderPass for ForwardLitPass {
         self.pipelines.settled(wait)
     }
 
+    /// A material variant compiles off the frame: the frame that draws with it
+    /// has to come even where nothing else changes.
+    fn needs_frame(&self) -> bool {
+        self.pipelines
+            .compiles()
+            .any(|compile| compile.is_pending())
+    }
+
     fn name(&self) -> &'static str {
         match self.role {
             helio_mats::ProgramRole::Shading => "ForwardLit",
