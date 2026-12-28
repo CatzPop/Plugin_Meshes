@@ -1226,13 +1226,16 @@ mod tests {
             }
         }
         let attributes: Vec<u8> = p.iter().flatten().flat_map(|f| f.to_le_bytes()).collect();
-        let (mut vs, tris) = weld(&MeshInput {
-            positions: &p,
-            attributes: &attributes,
-            attribute_stride: 12,
-            indices: &idx,
-            tri_material: &[],
-        });
+        let (mut vs, tris) = weld(
+            &MeshInput {
+                positions: &p,
+                attributes: &attributes,
+                attribute_stride: 12,
+                indices: &idx,
+                tri_material: &[],
+            },
+            None,
+        );
         mark_pieces(&mut vs, &tris, SMALL_MAX_TRIS);
         (vs, tris)
     }
@@ -1241,7 +1244,7 @@ mod tests {
 
     fn halve(vs: &VertexStore, tris: &[Tri]) -> SimplifyResult {
         let half = tris.len() / 2;
-        simplify_group(vs, tris, half, 1.0, true, false, false, None, None)
+        simplify_group(vs, tris, half, 1.0, true, false, false, None, None, None)
     }
 
     #[test]
