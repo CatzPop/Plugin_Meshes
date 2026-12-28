@@ -1045,9 +1045,11 @@ fn add_run(
 mod feature;
 mod plant_instances;
 mod portal_instances;
+mod shadow_casters;
 pub use feature::VgFeature;
 pub use plant_instances::VgPlantInstancesPass;
 pub use portal_instances::VgPortalInstancesPass;
+pub use shadow_casters::VgShadowCasters;
 
 /// `config` building the virtual-geometry passes for `runtime` (when the
 /// device supports them). `VG_DEBUG_VIEW` selects a virtual-geometry debug

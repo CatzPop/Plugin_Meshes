@@ -313,12 +313,14 @@ const SALT_SW: u32 = 0x51ed270bu;
 
 // Last frame's marks: the read-only snapshot, never written during the frame.
 fn hyst_test(key: u32) -> bool {
+    if (params.flags & VGC_FLAG_NO_HISTORY) != 0u { return false; }
     let bit = key & params.history_bits_mask;
     let w = hist_ro[bit >> 5u];
     return ((w >> (bit & 31u)) & 1u) != 0u;
 }
 
 fn hyst_mark(key: u32) {
+    if (params.flags & VGC_FLAG_NO_HISTORY) != 0u { return; }
     let bit = key & params.history_bits_mask;
     let word = params.hist_base + (bit >> 5u);
     let mask = 1u << (bit & 31u);
@@ -1289,6 +1291,7 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
     }
     var draw = !self_refined || !kids_resident;
     let forced = forced_level_of(ic.flags);
+    let coarser = self_refined && forced == 0u;
     var fade = VGC_FADE_ALL;
     if params.level_fade > 0.0 && forced == 0u {
         // The finer side's share of this cluster's own group, and of the group that replaces it.
@@ -1402,6 +1405,7 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
     let one_sided = (surface & (MATERIAL_FLAG_ALPHA_TEST | MATERIAL_FLAG_DOUBLE_SIDED)) == 0u;
     let limit = select(params.sw_edge_masked_px, params.sw_edge_px, one_sided);
     let bin = surface_bin(choose_bin(triangles, ic, b, edge, longest, limit, job_key(ic.key, job)), triangles, surface);
+    if coarser { statx_add(VGC_STATX_COARSER); }
     emit_cluster(inst, cs, bin, triangles, bound_px(b), fade);
 }
 
