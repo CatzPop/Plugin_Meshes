@@ -104,6 +104,8 @@ pub mod mesh_cache;
 pub mod mesh_files;
 #[cfg(feature = "gpu")]
 pub mod mesh_materials;
+#[cfg(feature = "gpu")]
+mod mesh_places;
 pub mod mesh_spatial;
 #[cfg(feature = "gpu")]
 pub mod mesh_tiling;
