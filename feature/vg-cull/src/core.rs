@@ -985,9 +985,41 @@ struct CullKernels {
     module: wgpu::ShaderModule,
     traverse_layout: wgpu::PipelineLayout,
     pipelines: Pipelines,
-    /// The traversal of [`VgCullScope::Plant`] (`VGC_PLANT_ONLY`, so never the
-    /// full one's), compiled off the frame when a cull first asks for it.
-    plant_traverse: OnceLock<Compiling<wgpu::ComputePipeline>>,
+    /// The traversals that do less than `pipelines.traverse`, by [`Traversal::index`]: each compiled
+    /// off the frame when a cull first asks for it.
+    narrower: [OnceLock<Compiling<wgpu::ComputePipeline>>; Traversal::COUNT],
+}
+
+/// What a traversal pipeline is compiled for. `pipelines.traverse` draws every frame there is; one
+/// that leaves out what a frame has not got draws the same picture with less.
+#[derive(Clone, Copy)]
+struct Traversal {
+    /// [`VgCullScope::Plant`] (`VGC_PLANT_ONLY`).
+    plant: bool,
+    /// Something may be shown in a pose (`VGC_POSES`): a pose table is bound.
+    poses: bool,
+}
+
+impl Traversal {
+    const COUNT: usize = 4;
+
+    /// Whether this is `pipelines.traverse` itself.
+    fn is_full(self) -> bool {
+        !self.plant && self.poses
+    }
+
+    fn index(self) -> usize {
+        usize::from(self.plant) * 2 + usize::from(self.poses)
+    }
+
+    fn label(self) -> &'static str {
+        [
+            "VgCull Traverse (no poses)",
+            "VgCull Traverse",
+            "VgCull Traverse (plant, no poses)",
+            "VgCull Traverse (plant)",
+        ][self.index()]
+    }
 }
 
 /// One [`CullKernels`] for the culls of a graph build: the first cull that
@@ -1158,7 +1190,7 @@ impl CullKernels {
             module,
             traverse_layout: pl2,
             pipelines,
-            plant_traverse: OnceLock::new(),
+            narrower: Default::default(),
         }
     }
 }
@@ -1421,31 +1453,51 @@ impl VgCullCore {
             && (self.fallback.is_some() || self.budget_scale > 1.0 || !self.config.stats)
     }
 
-    /// Blocks until the pipeline of [`VgCullScope::Plant`] is built (tests and offline tools; a frame
+    /// Blocks until the pipelines of [`VgCullScope::Plant`] are built (tests and offline tools; a frame
     /// draws with the full scope meanwhile).
     pub fn wait_for_plant_pipeline(&mut self, device: &wgpu::Device) {
-        let compiling = self.plant_pipeline(device);
-        if let Err(reason) = compiling.wait() {
-            panic!("plant cull pipeline: {reason}");
+        for poses in [false, true] {
+            let traversal = Traversal { plant: true, poses };
+            if let Err(reason) = self.narrower(device, traversal).wait() {
+                panic!("{}: {reason}", traversal.label());
+            }
         }
     }
 
-    /// The plant scope's traversal pipeline, its compile started on the first call.
-    fn plant_pipeline(&self, device: &wgpu::Device) -> &Compiling<wgpu::ComputePipeline> {
+    /// The pipeline of `traversal`, once it is built (always, for the full one).
+    fn traversal(
+        &self,
+        device: &wgpu::Device,
+        traversal: Traversal,
+    ) -> Option<&wgpu::ComputePipeline> {
+        if traversal.is_full() {
+            return Some(&self.kernels.pipelines.traverse);
+        }
+        self.narrower(device, traversal).ready()
+    }
+
+    /// The pipeline of a narrower `traversal`, its compile started on the first call.
+    fn narrower(
+        &self,
+        device: &wgpu::Device,
+        traversal: Traversal,
+    ) -> &Compiling<wgpu::ComputePipeline> {
         let kernels = &self.kernels;
-        let (module, layout) = (&kernels.module, &kernels.traverse_layout);
-        kernels.plant_traverse.get_or_init(|| {
-            let (module, layout) = (module.clone(), layout.clone());
-            Compiling::start(device, "VgCull Traverse (plant)", move |device| {
+        kernels.narrower[traversal.index()].get_or_init(|| {
+            let (module, layout) = (kernels.module.clone(), kernels.traverse_layout.clone());
+            Compiling::start(device, traversal.label(), move |device| {
                 helio_core::shader::create_compute_pipeline(
                     device,
                     wgpu::ComputePipelineDescriptor {
-                        label: Some("VgCull Traverse (plant)"),
+                        label: Some(traversal.label()),
                         layout: Some(&layout),
                         module: &module,
                         entry_point: Some("cs_traverse"),
                         compilation_options: wgpu::PipelineCompilationOptions {
-                            constants: &[("VGC_PLANT_ONLY", 1.0)],
+                            constants: &[
+                                ("VGC_PLANT_ONLY", f64::from(u8::from(traversal.plant))),
+                                ("VGC_POSES", f64::from(u8::from(traversal.poses))),
+                            ],
                             ..Default::default()
                         },
                         cache: None,
@@ -1709,7 +1761,15 @@ impl VgCullCore {
             bytemuck::cast_slice(&[seeded, 0, 0, 0]),
         );
         let plant_ready = self.config.scope == VgCullScope::Plant
-            && self.plant_pipeline(device).ready().is_some();
+            && self
+                .traversal(
+                    device,
+                    Traversal {
+                        plant: true,
+                        poses: inputs.poses.is_some(),
+                    },
+                )
+                .is_some();
         let active = active_scope(
             self.config.scope,
             self.fallback,
@@ -1971,10 +2031,14 @@ impl VgCullCore {
         });
         pass.dispatch_workgroups(1, 1, 1);
         // The whole traversal, one persistent dispatch (see the crate docs).
-        let plant = (self.active == VgCullScope::Plant)
-            .then(|| self.kernels.plant_traverse.get().and_then(Compiling::ready))
-            .flatten();
-        pass.set_pipeline(plant.unwrap_or(&self.kernels.pipelines.traverse));
+        let traversal = Traversal {
+            plant: self.active == VgCullScope::Plant,
+            poses: inputs.poses.is_some(),
+        };
+        pass.set_pipeline(
+            self.traversal(device, traversal)
+                .unwrap_or(&self.kernels.pipelines.traverse),
+        );
         pass.dispatch_workgroups(self.config.max_groups.max(1), 1, 1);
         pass.set_pipeline(&self.kernels.pipelines.finalize);
         pass.dispatch_workgroups(1, 1, 1);
