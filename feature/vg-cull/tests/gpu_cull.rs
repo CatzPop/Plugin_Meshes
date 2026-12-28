@@ -4264,9 +4264,7 @@ fn scoped_core(g: &Gpu, scope: VgCullScope) -> VgCullCore {
             ..Default::default()
         },
     );
-    if scope == VgCullScope::Plant {
-        core.wait_for_plant_pipeline(&g.device);
-    }
+    core.wait_for_pipelines(&g.device);
     core
 }
 
