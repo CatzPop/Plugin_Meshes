@@ -100,4 +100,37 @@ impl<T: Send + 'static> Lazy<T> {
     pub(crate) fn failed(&self) -> bool {
         matches!(self.0, Making::Failed)
     }
+
+    /// Whether its task still runs: only a drawn frame takes the result, so a
+    /// still view must keep drawing until then. Read from the task's answer,
+    /// not from the last poll, so a pass that stops asking does not hold the
+    /// view awake. A task dropped unrun (cancelled) no longer counts.
+    pub(crate) fn compiling(&self) -> bool {
+        match &self.0 {
+            Making::Pending(answer) => {
+                Arc::strong_count(answer) > 1
+                    && answer.lock().unwrap_or_else(|p| p.into_inner()).is_none()
+            }
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_program_compiles_only_while_its_task_has_not_answered() {
+        assert!(!Lazy::<u32>::new().compiling(), "never asked for");
+        let answer = Answer::<u32>::default();
+        let task = answer.clone();
+        let lazy = Lazy(Making::Pending(answer));
+        assert!(lazy.compiling());
+        *task.lock().unwrap() = Some(Ok(1));
+        assert!(!lazy.compiling(), "answered: the settle frame takes it");
+        *task.lock().unwrap() = None;
+        drop(task);
+        assert!(!lazy.compiling(), "the task was dropped unrun");
+    }
 }

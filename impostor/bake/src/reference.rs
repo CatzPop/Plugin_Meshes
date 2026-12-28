@@ -328,6 +328,18 @@ fn spread_normal(axis: Vec3, length: f32, random: [f32; 2]) -> Vec3 {
     axis * cos + (x * phi.cos() + y * phi.sin()) * sin
 }
 
+/// The one texel of `map` under `uv`, as `impostor_normal_texel` reads it.
+fn texel(impostor: &Impostor, map: usize, level: u32, cell: [u32; 2], uv: Vec2) -> [f32; 4] {
+    let d = &impostor.desc;
+    let frame = [d.frame[0] >> level, d.frame[1] >> level];
+    let x = ((uv.x * frame[0] as f32) as u32).min(frame[0] - 1);
+    let y = ((uv.y * frame[1] as f32) as u32).min(frame[1] - 1);
+    let width = (d.grid * frame[0]) as usize;
+    impostor.levels[level as usize][map]
+        [(cell[1] * frame[1] + y) as usize * width + (cell[0] * frame[0] + x) as usize]
+        .map(|v| v as f32 / 255.0)
+}
+
 fn shade(
     impostor: &Impostor,
     level: u32,
@@ -337,15 +349,17 @@ fn shade(
     random: [f32; 2],
 ) -> Shade {
     let colour = fetch(impostor, MAP_COLOUR, level, cell, uv);
-    let n = fetch(impostor, MAP_NORMAL, level, cell, uv);
-    let surface = fetch(impostor, MAP_SURFACE, level, cell, uv);
+    // Unfiltered: a blend of two leaves' octahedral coordinates is no blend of
+    // their directions.
+    let n = texel(impostor, MAP_NORMAL, level, cell, uv);
+    let spread = texel(impostor, MAP_SURFACE, level, cell, uv)[0];
     let root = Vec3::new(colour[0], colour[1], colour[2]);
     Shade {
         albedo: root * root,
         occlusion: colour[3],
         normal: spread_normal(
             oct_decode(ViewMapping::Sphere, Vec2::new(n[0], n[1])),
-            surface[0],
+            spread,
             random,
         ),
         t,
@@ -587,5 +601,53 @@ pub fn difference(mesh: &[Pixel], impostor: &[Pixel]) -> Difference {
         coverage_ratio: (iw / mw.max(1e-9)) as f32,
         coverage_error: (error / count.max(1) as f64) as f32,
         luminance_ratio: (il / ml.max(1e-9)) as f32,
+    }
+}
+
+#[cfg(test)]
+mod normal_tests {
+    use super::*;
+    use helio_impostor_format::{oct_encode, ImpostorDesc, MAPS};
+
+    /// Two leaves side by side, both facing down, their octahedral coordinates on
+    /// opposite sides of the map: a read between them gives one of the two, never
+    /// the blend of their coordinates, which faces up and takes a sun they do not.
+    #[test]
+    fn a_normal_between_two_texels_is_one_of_theirs() {
+        let desc = ImpostorDesc {
+            mapping: ViewMapping::Hemisphere,
+            grid: 2,
+            frame: [4, 4],
+            square: 4,
+            mips: 1,
+            center: Vec3::ZERO,
+            radius: 1.0,
+            bounds_min: Vec3::splat(-1.0),
+            bounds_max: Vec3::splat(1.0),
+            emissive: 0.0,
+            light_through: Default::default(),
+        };
+        let mut maps: [Vec<[u8; 4]>; MAPS] = std::array::from_fn(|_| vec![[0; 4]; 64]);
+        let leaves = [
+            Vec3::new(-1.0, -1.0, 0.0).normalize(),
+            Vec3::new(1.0, -1.0, 0.0).normalize(),
+        ];
+        for (x, leaf) in leaves.into_iter().enumerate() {
+            let n = oct_encode(ViewMapping::Sphere, leaf);
+            let unorm = |v: f32| (v * 255.0 + 0.5) as u8;
+            maps[MAP_NORMAL][8 + 1 + x] = [unorm(n.x), unorm(n.y), 0, 255];
+            // One leaf a texel: no spread.
+            maps[MAP_SURFACE][8 + 1 + x] = [255, 255, 0, 0];
+        }
+        let impostor = Impostor {
+            desc,
+            levels: vec![maps],
+        };
+        // Across the two texels' shared edge, in row 1.
+        for (u, leaf) in [(0.49, leaves[0]), (0.51, leaves[1])] {
+            let uv = Vec2::new(u, 0.375);
+            let n = shade(&impostor, 0, [0, 0], uv, 0.0, [0.0, 0.0]).normal;
+            assert!(n.dot(leaf) > 0.99, "{n} for {leaf}");
+        }
     }
 }

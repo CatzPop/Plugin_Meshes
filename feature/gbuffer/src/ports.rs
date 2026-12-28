@@ -35,6 +35,8 @@ pub(crate) struct GBufferIo {
     pub(crate) culled: Option<Port<Value<CulledBatchFrameData>>>,
     /// The batch's feedback: the part of the culled draws this run measures.
     pub(crate) feedback_draws: Option<Opt<Value<DrawSegments>>>,
+    /// The offered instances' feedback: the same part of each source's draws.
+    pub(crate) classic_feedback: Option<Opt<Value<crate::feedback_draws::ClassicFeedbackDraws>>>,
     pub(crate) occurrences: Option<OccurrenceIo>,
     pub(crate) vertices: Port<Buffer>,
     pub(crate) indices: Port<Buffer>,
@@ -65,6 +67,12 @@ impl GBufferIo {
             (source == BATCH).then(|| io.read("culled_batch", helio_mesh_api::CULLED_BATCH));
         let feedback_draws = (source == BATCH && role == ProgramRole::Feedback)
             .then(|| io.maybe("mesh_feedback_draws", crate::feedback_draws::FEEDBACK_DRAWS));
+        let classic_feedback = (source == CLASSIC && role == ProgramRole::Feedback).then(|| {
+            io.maybe(
+                "mesh_classic_feedback_draws",
+                crate::feedback_draws::CLASSIC_FEEDBACK_DRAWS,
+            )
+        });
         let occurrences = (source == OCCURRENCES).then(|| OccurrenceIo {
             found: io.maybe(
                 "mesh_portal_occurrences",
@@ -80,6 +88,7 @@ impl GBufferIo {
             batch,
             culled,
             feedback_draws,
+            classic_feedback,
             occurrences,
             vertices: io.scene(helio_mesh_api::MESH_VERTICES),
             indices: io.scene(helio_mesh_api::MESH_INDICES),
