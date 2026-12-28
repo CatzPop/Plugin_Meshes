@@ -156,6 +156,11 @@ struct VgSeed {
 // against the frustum, its cone or depth. The cut (the error tests) and the thinning stay.
 override VGC_PLANT_ONLY: bool = false;
 
+// Whether a frame may have an instance shown in a pose. A constant of the traversal pipeline, because
+// what a pose asks of a cluster (its joints' matrices, the box around where they take it) holds
+// registers of every invocation, of a scene without a character too.
+override VGC_POSES: bool = true;
+
 const WG: u32 = 64u;
 const STACK_CAP: u32 = 1024u;
 const STACK_MASK: u32 = 1023u;
@@ -482,7 +487,7 @@ fn ctx_unpack(id: u32, c: VgInstanceContext) -> InstCtx {
     return ic;
 }
 
-fn inst_skinned(flags: u32) -> bool { return (flags & VG_INST_SKINNED) != 0u; }
+fn inst_skinned(flags: u32) -> bool { return VGC_POSES && (flags & VG_INST_SKINNED) != 0u; }
 
 // The sphere that holds a skinned instance posed: its object row's bounds. Read
 // where it is asked for, and the pose too: held in `InstCtx` they would take
