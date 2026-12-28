@@ -40,6 +40,7 @@ struct Stage {
     material: Entity,
     asset: Arc<skeletal_assets::skmesh::SkeletalMeshAsset>,
     stats: helio_core::FrameStats,
+    settings: RayTracingSettings,
 }
 
 impl Stage {
@@ -70,6 +71,7 @@ impl Stage {
             material: world.spawn(),
             asset: Arc::new(asset),
             stats: helio_core::FrameStats::new(&device),
+            settings: RayTracingSettings::default(),
             device,
             queue,
             world,
@@ -86,6 +88,26 @@ impl Stage {
         };
         stage.rays.surfaces.insert(stage.material, Some(opaque));
         Some(stage)
+    }
+
+    /// A character `far` metres from the eye.
+    fn character_at(&mut self, far: f64) -> Entity {
+        let entity = self.character();
+        let owner = self.world.get::<ComponentOwner>(entity).unwrap().entity();
+        let mut place = self.world.get_mut::<Transform>(owner).unwrap();
+        place.get_mut().position = [far, 0.0, 0.0];
+        entity
+    }
+
+    /// Whether `entity` is traced in the shared pose it was last told to show.
+    fn traced_in(&self, entity: Entity, pose: &SharedPose) -> bool {
+        let Some(Ok(traced)) = self.rays.entries.get(&entity).map(|e| &e.state) else {
+            return false;
+        };
+        let shown =
+            matches!(traced.key, BlasKey::Posed { pose: shown, .. } if shown == pose.serial());
+        let id = self.rays.blases[&traced.key].id;
+        shown && (traced.slot).is_some_and(|slot| self.rays.instances[slot].geometry_id == id)
     }
 
     fn character(&mut self) -> Entity {
@@ -130,7 +152,7 @@ impl Stage {
             &self.world,
             DVec3::ZERO,
             DVec3::ZERO,
-            RayTracingSettings::default(),
+            self.settings,
             &self.skins,
             &skinned,
             &mut encoder,
@@ -214,6 +236,80 @@ fn a_crowd_traces_one_blas_for_each_pose() {
     stage.frame();
     stage.frames(400, 0);
     assert_eq!(stage.blases(), (0, 0));
+}
+
+/// A pose is built and traced in the frame it is first shown.
+#[test]
+fn a_shared_pose_is_traced_in_the_frame_that_shows_it() {
+    let Some(mut stage) = Stage::new() else {
+        eprintln!("skipping: no GPU adapter with ray queries available");
+        return;
+    };
+    let crowd: Vec<Entity> = (0..3).map(|_| stage.character()).collect();
+    stage.frame();
+    stage.frames(2, 3);
+    for step in 0..5 {
+        let shown = pose(step as f32);
+        for entity in &crowd {
+            show_shared_pose(&mut stage.world, *entity, &shown);
+        }
+        stage.frames(1, 3);
+        for entity in &crowd {
+            assert!(stage.traced_in(*entity, &shown), "step {step}");
+        }
+        // Their rows read the new pose's vertices.
+        let vertex = stage.skins.instance(crowd[0]).unwrap().cache_vertex;
+        let rows = stage.rays.table.rows();
+        for (slot, instance) in stage.rays.instances.iter().enumerate() {
+            let row = rows[instance.custom_data as usize];
+            assert_eq!((row.skinned_vertex, row.instance), (vertex, slot as u32));
+        }
+    }
+}
+
+/// With a budget of one BLAS a frame the nearest goes first, whether its pose
+/// is its own or shared, and a pose nobody is traced in takes none of it.
+#[test]
+fn the_nearest_are_refit_first() {
+    let Some(mut stage) = Stage::new() else {
+        eprintln!("skipping: no GPU adapter with ray queries available");
+        return;
+    };
+    let far: Vec<Entity> = (0..4)
+        .map(|i| stage.character_at(60.0 + f64::from(i)))
+        .collect();
+    let near = stage.character_at(2.0);
+    let old = pose(0.0);
+    for entity in far.iter().chain([&near]) {
+        show_shared_pose(&mut stage.world, *entity, &old);
+    }
+    stage.frame();
+    stage.frames(3, 5);
+    assert!(stage.traced_in(near, &old));
+
+    stage.settings.skinned_refit_triangles = 1;
+    let poses: Vec<_> = (1..=5).map(|at| pose(at as f32)).collect();
+    // The far ones ask first.
+    for (entity, pose) in far.iter().zip(&poses) {
+        show_shared_pose(&mut stage.world, *entity, pose);
+    }
+    show_shared_pose(&mut stage.world, near, &poses[4]);
+    stage.frames(1, 5);
+    assert!(stage.traced_in(near, &poses[4]));
+    let built = |stage: &Stage| {
+        let shown = far.iter().zip(&poses);
+        shown
+            .filter(|(who, pose)| stage.traced_in(**who, pose))
+            .count()
+    };
+    assert_eq!(built(&stage), 0, "one a frame");
+
+    // One of the far goes on before its pose was built: that one is left out.
+    let last = pose(9.0);
+    show_shared_pose(&mut stage.world, far[3], &last);
+    stage.frames(4, 5);
+    assert_eq!(built(&stage), 3);
+    assert!(stage.traced_in(far[3], &last));
 }
 
 /// What a crowd costs the thread that prepares a frame, where everyone moves

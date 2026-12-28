@@ -55,13 +55,18 @@
 //!   rebuilt on the acceleration policy's schedule, nothing when its pose
 //!   is unchanged. Refits are budgeted in triangles a frame
 //!   (`helio_pass_mesh_rays::RAY_TRACING`'s `skinned_refit_triangles`), nearest
-//!   first and the longest-waiting ahead of nearer ones; an instance over the
-//!   budget keeps last frame's BLAS (a frame stale, not wrong). Their rows
+//!   first and the longest-waiting ahead of nearer ones, and recorded
+//!   together (`helio_core::BlasBatch`); an instance over the budget keeps the
+//!   BLAS of an earlier pose, and the parts of it that moved since shadow
+//!   each other where they should not. Their rows
 //!   (`RAY_INSTANCE_SKINNED`) point the tracer at the cache, so a hit shades
 //!   from the skinned normal. Characters that show a shared pose
 //!   (`helio_component::skinning::SharedPose`) share its BLAS too, built once
 //!   and kept while the skin cache holds the pose, so a crowd costs rays an
-//!   instance each. One whose pose has no BLAS yet is traced as it was.
+//!   instance each. It is built under the same budget, as near as the nearest
+//!   who shows it; until then they are traced as they were, and from then on,
+//!   in the same frame, in the new one. Going on to the next pose is no
+//!   evaluation: only the instance's BLAS and its rows' vertices change.
 //! - **Coordinate spaces.** Each row carries the space slot its owner is
 //!   authored in (`pulsar_scene_model::frames::space_of`), and each TLAS
 //!   instance's mask is its caster class in its space's group
@@ -195,7 +200,12 @@ fn nearest_first(
     let frames = |entity: &Entity| waited.get(entity).copied().unwrap_or(0);
     let mut all: Vec<(f64, Entity)> = dirty
         .into_iter()
-        .map(|entity| (distance(entity) / f64::from(frames(&entity).saturating_add(1)), entity))
+        .map(|entity| {
+            (
+                distance(entity) / f64::from(frames(&entity).saturating_add(1)),
+                entity,
+            )
+        })
         .collect();
     all.select_nth_unstable_by(budget, |a, b| a.0.total_cmp(&b.0));
     let later = all.split_off(budget);
@@ -466,6 +476,13 @@ struct Entry {
     state: Result<Traced, Skip>,
 }
 
+/// The shared pose a character shows and is not traced in yet.
+struct PoseWait {
+    key: BlasKey,
+    /// More of it changed than the pose: it is evaluated once that is built.
+    whole: bool,
+}
+
 /// The meshes below an entity: one for most (a mesh's own object), and then no
 /// allocation.
 #[derive(Default)]
@@ -601,9 +618,9 @@ pub struct WorldRayScene {
     /// Since when BLASes wanted again wait to be built, and the finding on it.
     late_since: Option<Instant>,
     late: LateFinding,
-    /// Shared poses waiting for their BLAS, and the frames since those
+    /// Shared poses whose BLAS is not built, and the frames since those
     /// nobody shows were dropped.
-    posed_queue: VecDeque<BlasKey>,
+    posed_queue: Vec<BlasKey>,
     posed_swept: u32,
     next_id: u64,
     entries: EntityMap<Entry>,
@@ -615,6 +632,9 @@ pub struct WorldRayScene {
     placed: Vec<Option<Placed>>,
     /// Meshes whose skip clears without a journaled change.
     waiting: HashSet<Entity>,
+    /// Characters traced in the pose before until the BLAS of the shared one
+    /// they show is built.
+    pose_waits: HashMap<Entity, PoseWait>,
     /// Traced meshes whose BLAS is not built yet.
     awaiting_blas: HashSet<Entity>,
     /// TLAS order: the mesh of each instance, its input and shadow mask.
@@ -769,7 +789,7 @@ impl WorldRayScene {
             dropped: 0,
             late_since: None,
             late: LateFinding::default(),
-            posed_queue: VecDeque::new(),
+            posed_queue: Vec::new(),
             posed_swept: 0,
             next_id: 0,
             entries: EntityMap::default(),
@@ -777,6 +797,7 @@ impl WorldRayScene {
             moved: EntityMap::default(),
             placed: Vec::new(),
             waiting: HashSet::default(),
+            pose_waits: HashMap::default(),
             awaiting_blas: HashSet::default(),
             slots: Vec::new(),
             instances: Vec::new(),
@@ -865,7 +886,8 @@ impl WorldRayScene {
         // A new criterion re-tests every traced instance.
         if settings != self.settings {
             if settings.cut_out_micromaps != self.settings.cut_out_micromaps {
-                self.pending.extend(self.entries.keys().iter().map(|entity| (*entity, 0)));
+                self.pending
+                    .extend(self.entries.keys().iter().map(|entity| (*entity, 0)));
             }
             self.settings = settings;
             self.tested_at = None;
@@ -901,13 +923,21 @@ impl WorldRayScene {
             far,
             move |distance, radius| settings.traces(distance, radius, 1.0),
         ));
-        // Skinned instances the cache moved or dropped: their rows follow.
-        dirty.extend(skin_frame.moved.iter().copied());
         // Material rows or keys the mirror flushed (an instance bound its
         // loaded material, a graph compiled): the surfaces read from them.
         {
             profiling::profile_scope!("ray_scene: refresh surfaces");
             self.refresh_surfaces(store, mirror, world, &mut dirty);
+        }
+        // Skinned instances the cache moved or dropped: their rows follow. Most
+        // only went on to the next shared pose.
+        {
+            profiling::profile_scope!("ray_scene: follow poses");
+            for &entity in &skin_frame.moved {
+                if !dirty.contains(&entity) && !self.follow_pose(store, skins, entity) {
+                    dirty.insert(entity);
+                }
+            }
         }
         // A budget of meshes a frame; the rest wait for the next frames (a
         // level loading spreads over them).
@@ -917,8 +947,7 @@ impl WorldRayScene {
                 Some(Ok(traced)) => traced.center.distance(eye),
                 _ => NEW_AT,
             };
-            let (now, later) =
-                nearest_first(dirty, &waited, self.settings.mesh_updates, distance);
+            let (now, later) = nearest_first(dirty, &waited, self.settings.mesh_updates, distance);
             self.pending = later;
             for &entity in &now {
                 self.evaluate(world, mirror, store, skins, entity);
@@ -966,6 +995,10 @@ impl WorldRayScene {
         {
             profiling::profile_scope!("ray_scene: refit skinned");
             self.refit_skinned(store, skins, encoder);
+        }
+        {
+            profiling::profile_scope!("ray_scene: show built poses");
+            self.show_built_poses(world, mirror, store, skins);
         }
         {
             profiling::profile_scope!("ray_scene: admit built");
@@ -1457,19 +1490,22 @@ impl WorldRayScene {
         }) = &entry
             && matches!(next.key, BlasKey::Posed { .. })
         {
-            let built = self.want_posed(next);
+            let state = self.want_posed(&next.key, next.source_hint);
             // It is traced in the pose before until the new one is built.
             let before = self.entries.get(&entity).map(|e| &e.state);
-            if !built
+            if state == BlasState::Queued
                 && let Some(Ok(before)) = before
                 && before.slot.is_some()
                 && before.rows.first().map(|r| (r.base_vertex, r.first_index))
                     == next.rows.first().map(|r| (r.base_vertex, r.first_index))
             {
-                self.waiting.insert(entity);
+                let key = next.key.clone();
+                self.pose_waits
+                    .insert(entity, PoseWait { key, whole: true });
                 return;
             }
         }
+        self.pose_waits.remove(&entity);
         if self.near.is_template(entity) {
             self.near.invalidate();
         }
@@ -1616,17 +1652,17 @@ impl WorldRayScene {
             .any(|key| matches!(key, BlasKey::Posed { .. }))
     }
 
-    /// Whether the BLAS of the shared pose `traced` shows can be traced (or
-    /// never will be); it is queued the first time.
-    fn want_posed(&mut self, traced: &Traced) -> bool {
-        if let Some(blas) = self.blases.get(&traced.key) {
-            return blas.state != BlasState::Queued;
+    /// The state of the shared pose `key`'s BLAS, which is asked for if this scene
+    /// holds none; its triangles are at `source`.
+    fn want_posed(&mut self, key: &BlasKey, source: (Source, u64)) -> BlasState {
+        if let Some(blas) = self.blases.get(key) {
+            return blas.state;
         }
         self.next_id += 1;
-        self.posed_queue.push_back(traced.key.clone());
-        let (source, triangles) = traced.source_hint;
+        self.posed_queue.push(key.clone());
+        let (source, triangles) = source;
         self.blases.insert(
-            traced.key.clone(),
+            key.clone(),
             Blas {
                 id: self.next_id - 1,
                 users: 0,
@@ -1642,52 +1678,163 @@ impl WorldRayScene {
                 cut_outs: None,
             },
         );
-        false
+        BlasState::Queued
     }
 
-    /// Build the queued BLASes of shared poses, within `budget` triangles (one
-    /// at least). The triangles built.
-    fn build_posed(
-        &mut self,
-        index_pool: &wgpu::Buffer,
-        skins: &SkinCache,
-        budget: u64,
-        encoder: &mut wgpu::CommandEncoder,
-    ) -> u64 {
-        let mut built = 0;
-        while built < budget
-            && let Some(key) = self.posed_queue.pop_front()
+    /// `entity`, traced in a shared pose, is traced in the one it shows now, or
+    /// waits for that one's BLAS ([`Self::pose_waits`]). Nothing else of it
+    /// changes: its rows stay where they are, and so does it in the TLAS. A
+    /// crowd does this many times a second. False when it is more than that,
+    /// and it is to be evaluated.
+    fn follow_pose(&mut self, store: &SceneGpuStore, skins: &SkinCache, entity: Entity) -> bool {
+        if self.pose_waits.get(&entity).is_some_and(|wait| wait.whole) {
+            return false;
+        }
+        let Some(Ok(traced)) = self.entries.get(&entity).map(|e| &e.state) else {
+            return false;
+        };
+        let BlasKey::Posed {
+            pose: before,
+            geometry,
+            sections,
+        } = &traced.key
+        else {
+            return false;
+        };
+        let (Some(skin), Some(indices), Source::Skinned { first_index }) = (
+            skins.instance(entity),
+            SkeletalMeshComponent::indices_gpu_handle(store, entity.index()),
+            traced.source_hint.0,
+        ) else {
+            return false;
+        };
+        let Some(pose) = skin.shared else {
+            return false;
+        };
+        if traced.rows.first().map(|row| row.base_vertex) != Some(skin.mesh_vertex)
+            || indices.offset != first_index
         {
-            let (Some(blas), BlasKey::Posed { pose, sections, .. }) =
-                (self.blases.get_mut(&key), &key)
-            else {
-                continue;
+            return false;
+        }
+        if pose != *before {
+            let key = BlasKey::Posed {
+                pose,
+                geometry: *geometry,
+                sections: sections.clone(),
             };
-            let (Some(skin), Source::Skinned { first_index }) =
-                (skins.shared_pose(*pose), blas.source)
-            else {
+            let (slot, near) = (traced.slot, traced.near);
+            match self.want_posed(&key, traced.source_hint) {
+                BlasState::Built => {}
+                BlasState::Queued if slot.is_none() => {}
+                BlasState::Queued => {
+                    self.pose_waits
+                        .insert(entity, PoseWait { key, whole: false });
+                    return true;
+                }
+                BlasState::Dropped | BlasState::Failed => return false,
+            }
+            let blas = self.blases.get_mut(&key).expect("wanted");
+            blas.users += 1;
+            blas.near += u32::from(near);
+            if let Some(slot) = slot {
+                self.instances[slot].geometry_id = blas.id;
+            }
+            let traced = self.traced_mut(entity).expect("held above");
+            let before = std::mem::replace(&mut traced.key, key);
+            // It stays for whoever shows it next (`sweep_posed`).
+            if let Some(blas) = self.blases.get_mut(&before) {
+                blas.users -= 1;
+                blas.near -= u32::from(near);
+            }
+        }
+        self.pose_waits.remove(&entity);
+        let traced = self.traced_mut(entity).expect("held above");
+        for row in &mut traced.rows {
+            row.skinned_vertex = skin.cache_vertex;
+        }
+        if traced.slot.is_some() {
+            let (first, count) = (traced.first_row, traced.rows.len());
+            self.table.repose(first, count, skin.cache_vertex);
+            self.table_dirty = true;
+        }
+        true
+    }
+
+    fn traced_mut(&mut self, entity: Entity) -> Option<&mut Traced> {
+        self.entries.get_mut(&entity)?.state.as_mut().ok()
+    }
+
+    /// Who waited for a shared pose this frame built is traced in it in the
+    /// same frame.
+    fn show_built_poses(
+        &mut self,
+        world: &World,
+        mirror: &GpuMirrorHandle,
+        store: &SceneGpuStore,
+        skins: &SkinCache,
+    ) {
+        let blases = &self.blases;
+        let state = |wait: &PoseWait| blases.get(&wait.key).map(|blas| blas.state);
+        let waits = self.pose_waits.iter();
+        let ready: Vec<(Entity, bool)> = waits
+            .filter(|(_, wait)| state(wait) != Some(BlasState::Queued))
+            .map(|(entity, wait)| (*entity, wait.whole))
+            .collect();
+        for (entity, whole) in ready {
+            if whole {
+                self.stats_stale = true;
+                self.evaluate(world, mirror, store, skins, entity);
+            } else if !self.follow_pose(store, skins, entity) {
+                self.pose_waits.remove(&entity);
+                self.pending.insert(entity, 0);
+            }
+        }
+    }
+
+    /// The shared poses to build and how near the nearest character is that
+    /// would be traced in each. One that only culled ones show waits until
+    /// that changes.
+    fn posed_due(&mut self, skins: &SkinCache) -> HashMap<BlasKey, f64> {
+        let mut due = HashMap::default();
+        if self.posed_queue.is_empty() {
+            return due;
+        }
+        let blases = &mut self.blases;
+        self.posed_queue.retain(|key| {
+            let (Some(blas), BlasKey::Posed { pose, .. }) = (blases.get_mut(key), key) else {
+                return false;
+            };
+            if blas.state == BlasState::Queued && skins.shared_pose(*pose).is_none() {
                 // Nobody shows it any more.
                 blas.state = BlasState::Failed;
-                continue;
+            }
+            blas.state == BlasState::Queued
+        });
+        let (entries, eye) = (&self.entries, self.eye);
+        let mut wants = |entity: &Entity, key: Option<&BlasKey>| {
+            let Some(Ok(traced)) = entries.get(entity).map(|e| &e.state) else {
+                return;
             };
-            let segments =
-                skinned_segments(&skin, skins.buffer(), index_pool, first_index, sections);
-            // It never changes, so it is compacted as a static mesh's is.
-            let result =
-                self.blas
-                    .build(blas.id, encoder, segments, helio_core::Movability::Static);
-            blas.state = match result {
-                Ok(_) => BlasState::Built,
-                Err(error) => {
-                    tracing::warn!(
-                        "Meshes: a shared pose's BLAS could not be built ({error}); it is not traced"
-                    );
-                    BlasState::Failed
+            let key = key.unwrap_or(&traced.key);
+            let queued = |blas: &Blas| blas.state == BlasState::Queued;
+            if !matches!(key, BlasKey::Posed { .. }) || !blases.get(key).is_some_and(queued) {
+                return;
+            }
+            let distance = traced.center.distance(eye);
+            match due.get_mut(key) {
+                Some(nearest) => *nearest = distance.min(*nearest),
+                None => {
+                    due.insert(key.clone(), distance);
                 }
-            };
-            built += blas.triangles;
+            }
+        };
+        for (entity, wait) in &self.pose_waits {
+            wants(entity, Some(&wait.key));
         }
-        built
+        for entity in &self.awaiting_blas {
+            wants(entity, None);
+        }
+        due
     }
 
     /// Every [`POSED_SWEEP`] frames: drop the BLASes of shared poses that
@@ -1810,6 +1957,7 @@ impl WorldRayScene {
             }
         }
         self.waiting.remove(&entity);
+        self.pose_waits.remove(&entity);
         self.awaiting_blas.remove(&entity);
         self.skinned.remove(&entity);
         let Ok(traced) = old.state else {
@@ -2611,11 +2759,13 @@ impl WorldRayScene {
         }
     }
 
-    /// Build or refit the skinned instances' BLASes whose pose the skin cache
-    /// changed, up to the frame's triangle budget: nearest first, an instance
-    /// that waited counting as nearer by its frames waited (none waits for
-    /// ever). The rest keep last frame's BLAS. An unchanged pose costs
-    /// nothing.
+    /// Refits (or builds) the BLASes of posed skinned instances whose cached
+    /// pose moved, and builds those of the shared poses shown for the first
+    /// time, under the frame's triangle budget (at least one). The nearest go
+    /// first, a shared pose as near as the nearest who shows it, and each
+    /// frame one waits brings it nearer (none waits for ever). Over the budget,
+    /// an instance keeps the pose it was last traced in. An unchanged pose
+    /// costs nothing.
     fn refit_skinned(
         &mut self,
         store: &SceneGpuStore,
@@ -2631,7 +2781,14 @@ impl WorldRayScene {
             return;
         };
         let eye = self.eye;
-        let mut due: Vec<(f64, Entity, BlasKey)> = Vec::new();
+        let mut due: Vec<(f64, BlasKey, SkinnedInstance)> = Vec::new();
+        for (key, nearest) in self.posed_due(skins) {
+            if let BlasKey::Posed { pose, .. } = &key
+                && let Some(skin) = skins.shared_pose(*pose)
+            {
+                due.push((nearest / f64::from(1 + self.blases[&key].waited), key, skin));
+            }
+        }
         for entity in &self.skinned {
             let (Some(Ok(traced)), Some(skin)) = (
                 self.entries.get(entity).map(|e| &e.state),
@@ -2647,17 +2804,13 @@ impl WorldRayScene {
                 continue;
             }
             let priority = traced.center.distance(eye) / f64::from(1 + blas.waited);
-            due.push((priority, *entity, traced.key.clone()));
+            due.push((priority, traced.key.clone(), skin));
         }
         due.sort_by(|a, b| a.0.total_cmp(&b.0));
-        // Shared poses first: one serves many. The nearest characters, posed
-        // on their own, keep half at least.
         let mut budget = self.settings.skinned_refit_triangles;
-        let posed = self.build_posed(&index_pool.buffer, skins, budget.div_ceil(2), encoder);
-        budget = budget.saturating_sub(posed).max(budget / 2);
         let mut built_any = false;
-        for (_, entity, key) in due {
-            let skin = skins.instance(entity).expect("held above");
+        let mut batch = self.blas.batch(encoder);
+        for (_, key, skin) in due {
             let Some(blas) = self.blases.get_mut(&key) else {
                 continue;
             };
@@ -2665,22 +2818,20 @@ impl WorldRayScene {
                 blas.waited = blas.waited.saturating_add(1);
                 continue;
             }
-            let (BlasKey::Skinned { sections, .. }, Source::Skinned { first_index }) =
-                (&key, blas.source)
-            else {
+            // A shared pose never changes, so its BLAS is compacted as a static
+            // mesh's is.
+            let (sections, movability) = match &key {
+                BlasKey::Skinned { sections, .. } => (sections, helio_core::Movability::Dynamic),
+                BlasKey::Posed { sections, .. } => (sections, helio_core::Movability::Static),
+                _ => continue,
+            };
+            let Source::Skinned { first_index } = blas.source else {
                 continue;
             };
-            let segments = skinned_segments(
-                &skin,
-                skins.buffer(),
-                &index_pool.buffer,
-                first_index,
-                sections,
-            );
-            match self
-                .blas
-                .build(blas.id, encoder, segments, helio_core::Movability::Dynamic)
-            {
+            let vertices = skins.buffer();
+            let segments =
+                skinned_segments(&skin, vertices, &index_pool.buffer, first_index, sections);
+            match batch.build(blas.id, segments, movability) {
                 Ok(_) => {
                     blas.state = BlasState::Built;
                     blas.revision = skin.revision;
@@ -2790,7 +2941,8 @@ impl WorldRayScene {
                 _ => Structure::Never,
             }
         });
-        self.pending.extend(left.into_iter().map(|entity| (entity, 0)));
+        self.pending
+            .extend(left.into_iter().map(|entity| (entity, 0)));
         if !self.near.is_stale() {
             return;
         }
@@ -3874,7 +4026,8 @@ mod tests {
     fn the_nearest_changed_meshes_go_first_and_all_get_a_turn() {
         let mut world = World::new();
         let crowd: Vec<Entity> = (0..100).map(|_| world.spawn()).collect();
-        let places: HashMap<Entity, f64> = crowd.iter().copied().zip((1..).map(f64::from)).collect();
+        let places: HashMap<Entity, f64> =
+            crowd.iter().copied().zip((1..).map(f64::from)).collect();
         let (mut waited, mut turns) = (HashMap::default(), HashMap::<Entity, u32>::default());
         for _ in 0..40 {
             let dirty = crowd.iter().copied().collect();
