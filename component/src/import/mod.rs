@@ -264,7 +264,7 @@ fn roles_of(
 /// The constants of a glTF material, which says all there is to say.
 fn factors_of(
     factors: helio_asset_compat::MaterialFactors,
-    extras: &gltf_extras::MaterialExtras,
+    extras: &helio_asset_compat::gltf_materials::MaterialExtras,
 ) -> SourceFactors {
     use helio_asset_compat::MaterialCoverage as C;
     SourceFactors {
