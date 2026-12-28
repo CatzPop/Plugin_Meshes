@@ -245,7 +245,7 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     let n_c = normalize(normal_mat * (a0.normal * bc.x + a1.normal * bc.y + a2.normal * bc.z));
     material_dn_dx = normalize(normal_mat * (a0.normal * bx.x + a1.normal * bx.y + a2.normal * bx.z)) - n_c;
     material_dn_dy = normalize(normal_mat * (a0.normal * by.x + a1.normal * by.y + a2.normal * by.z)) - n_c;
-    input.world_tangent = normalize(model_mat3 * (a0.tangent * b.x + a1.tangent * b.y + a2.tangent * b.z));
+    input.world_tangent = model_mat3 * (a0.tangent * b.x + a1.tangent * b.y + a2.tangent * b.z);
     input.bitangent_sign = a0.bitangent_sign;
     input.tex_coords = a0.uv0 * b.x + a1.uv0 * b.y + a2.uv0 * b.z;
     input.material_id = material_slot;
@@ -283,9 +283,15 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
         material_dn_dx = -material_dn_dx;
         material_dn_dy = -material_dn_dy;
     }
+    // The mesh's own second uv set, as the classic drawer has it. A composed plant's cook writes
+    // none, so its graph reads the first set for both.
+    var tex_coords1 = a0.uv1 * b.x + a1.uv1 * b.y + a2.uv1 * b.z;
+    if vg_inst_composed(inst) {
+        tex_coords1 = input.tex_coords;
+    }
     var material_input = MaterialInput(
         input.clip_position, input.world_position, input.world_normal,
-        input.world_tangent, input.bitangent_sign, input.tex_coords, input.tex_coords,
+        input.world_tangent, input.bitangent_sign, input.tex_coords, tex_coords1,
         cam.position_near.xyz, globals.frame,
     );
     var content_to_drawn = mat3x3<f32>(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0));
@@ -323,11 +329,11 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     // The indirect light the plant hides from this point, its parts and its crown, as its
     // impostor bakes it.
     let sky = vec2<u32>(normal0.w, normal1.w);
-    surface.ao *= 1.0 - clamp(crown_sky_occlusion(sky, p), 0.0, 1.0);
+    let header_flags = vg_composed_parts.header.flags;
+    surface.ao *= 1.0 - clamp(crown_sky_occlusion(sky, p), 0.0, 1.0) * vg_composed_shade_kept(header_flags);
     // The material shades in its content's space; the G-buffer holds the
     // drawn space's normal.
     surface.normal = content_to_drawn * surface.normal;
-    let header_flags = vg_composed_parts.header.flags;
     if vg_inst_composed(inst) && (header_flags & VGS_CROWN_ANY) != 0u {
         surface = vgs_crown_surface(surface, header_flags, input.world_position,
             vgs_obj_vec4(row_word + VGS_OBJ_BOUNDS), space, cam.view_proj, px, f32(params.height));

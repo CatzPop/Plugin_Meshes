@@ -82,9 +82,11 @@ pub use skin::Skin;
 /// Revision 19 is that with plants' middle levels (`thin`) and the cover of thin shapes kept.
 /// Revision 20 leaves out triangles that fell onto an edge, which kept what is around them
 /// from being simplified.
-/// Revision 21 fills the clusters of loose pieces and sizes groups by what clusters share.
-/// Revision 22 goes on in volume cells where a mesh of loose pieces takes fewer of them.
-pub const COOK_REVISION: u32 = 22;
+/// Revision 22 (21 was never merged) leaves out specks, such as closed leaf stalks, also
+/// from groups that simplified well enough, and measures a two-sided sheet as wide as one side.
+/// Revision 23 fills the clusters of loose pieces and sizes groups by what clusters share.
+/// Revision 24 goes on in volume cells where a mesh of loose pieces takes fewer of them.
+pub const COOK_REVISION: u32 = 24;
 
 pub fn is_current_cook(header: &helio_vg_format::VgeoHeader) -> bool {
     header.asset.flags >> 16 == COOK_REVISION

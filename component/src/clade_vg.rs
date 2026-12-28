@@ -151,11 +151,12 @@ const HAND_TAG: [u8; 4] = *b"HAND";
 /// and a placement holds a rank offset, not its first rank. 5: the sky the crown hides, a placement
 /// and for the proxy. 6: those hide the part occlusion too, not the sky alone. 7: a mirrored piece
 /// keeps its front face, and vertices have the tangents of their uvs (MikkTSpace), not any
-/// perpendicular of the normal.
+/// perpendicular of the normal. 8: a cut-out leaf hides only what its alpha test keeps of it, not
+/// its whole triangle.
 /// A file of another version is refused
 /// (`peek`, `decode`) and cooked again; the version is in every content id
 /// (`crate::clade_vg_cook::prototype_content`), so no older `.vgeo` is taken for a new one.
-pub(crate) const VERSION: u32 = 7;
+pub(crate) const VERSION: u32 = 8;
 /// The extension of the composed file.
 pub const EXTENSION: &str = "cladevg";
 

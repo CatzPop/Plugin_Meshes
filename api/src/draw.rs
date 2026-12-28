@@ -131,6 +131,10 @@ pub const INSTANCE_FLAG_REVERSED_FACES: u32 = 1 << 23;
 /// surface's `SURFACE_FLAG_NO_OVERLAYS`, which the decal pass reads.
 pub const INSTANCE_FLAG_NO_DECALS: u32 = 1 << 24;
 
+/// With [`INSTANCE_FLAG_CLASSIC_SUPPRESSED`]: the portal occurrences still draw the instance,
+/// because what draws it in the main view does not draw through portals.
+pub const INSTANCE_FLAG_PORTAL_CLASSIC: u32 = 1 << 25;
+
 /// Raster flag (in [`crate::DrawSegment::raster_flags`]) of a segment whose
 /// instances can be cut away ([`INSTANCE_FLAG_CUT_AWAY`]): only its pipelines
 /// hold the box test, so every other draw keeps early depth. The object batch

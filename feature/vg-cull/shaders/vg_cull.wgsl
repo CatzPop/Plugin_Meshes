@@ -390,12 +390,9 @@ struct InstCtx {
     asset: u32,
     // The instance's first object row (its sections' rows follow).
     object_row: u32,
-    // Where a composed instance's part rows and ranks start (unused otherwise).
+    // Where a composed instance's part rows and ranks start; a skinned one's pose
+    // row in the first word (`vg_context_pose_row`). Unused otherwise.
     cref: VgComposedRef,
-    // A skinned instance's pose, and the sphere that holds it posed (its object
-    // row's bounds). Unused otherwise.
-    pose: VgPose,
-    posed: vec4<f32>,
     // What names the instance in the hysteresis and visibility marks
     // (`inst_identity`).
     key: u32,
@@ -484,22 +481,25 @@ fn ctx_unpack(id: u32, c: VgInstanceContext) -> InstCtx {
     if (c.flags & VG_INST_SWAYS) != 0u && id >= vg_seed.first {
         ic.key = sway_identity(ic);
     }
-    if inst_skinned(c.flags) {
-        let b = vgc_object(ctx_instance(ic), 0u).bounds;
-        ic.posed = vec4<f32>(b[0], b[1], b[2], b[3]);
-        ic.pose = vg_pose_of(vg_context_pose_row(c));
-    }
     return ic;
 }
 
 fn inst_skinned(flags: u32) -> bool { return (flags & VG_INST_SKINNED) != 0u; }
+
+// The sphere that holds a skinned instance posed: its object row's bounds. Read
+// where it is asked for, and the pose too: held in `InstCtx` they would take
+// registers of every invocation, of scenes without a character too.
+fn posed_sphere(ic: InstCtx) -> vec4<f32> {
+    let b = vgc_object(ctx_instance(ic), 0u).bounds;
+    return vec4<f32>(b[0], b[1], b[2], b[3]);
+}
 
 // Where an error of the instance's asset stored for sphere `s` is projected: `s`
 // placed by the instance. A pose takes what is in it elsewhere, so every error of
 // a skinned instance is projected at the sphere that holds it posed: one distance
 // for all of them, so the cut stays closed (`proj_err` grows with the error alone).
 fn error_sphere(ic: InstCtx, s: vec4<f32>) -> vec4<f32> {
-    if inst_skinned(ic.flags) { return ic.posed; }
+    if inst_skinned(ic.flags) { return posed_sphere(ic); }
     return vec4<f32>((ic.m * vec4<f32>(s.xyz, 1.0)).xyz, s.w * ic.scale);
 }
 
@@ -1162,7 +1162,7 @@ fn report_composed(ic: InstCtx, row: u32, first: VgComposedPart, triangles: u32)
 // level + 1); 0 for anything else.
 fn forced_level_of(flags: u32) -> u32 {
     if (flags & VG_INST_COMPOSED) == 0u { return 0u; }
-    return vg_composed_parts.header.forced_level;
+    return vg_composed_parts.header.forced_level & VG_COMPOSED_FORCED_LEVEL_MASK;
 }
 
 // With a level forced, a cluster draws when it is that level, or when it is the coarsest of a chain
@@ -1182,7 +1182,10 @@ fn forced_level_draws(ic: InstCtx, row: u32, parent_error: f32, forced: u32) -> 
 // its instance may.
 fn may_ask(cs: u32, ic: InstCtx, err: f32) -> bool {
     if params.ask_margin < 0.0 { return true; }
-    if inst_skinned(ic.flags) { return may_ask_within(bound_sphere(ic.posed.xyz, ic.posed.w), ic); }
+    if inst_skinned(ic.flags) {
+        let posed = posed_sphere(ic);
+        return may_ask_within(bound_sphere(posed.xyz, posed.w), ic);
+    }
     let extent = vg_load_cluster_bounds(cs >> VG_PAGE_CLUSTER_SHIFT, cs & VG_PAGE_CLUSTER_MASK);
     return may_ask_within(bound_cluster(extent, ic.m, err * ic.scale), ic);
 }
@@ -1211,7 +1214,8 @@ struct PosedCluster {
 // cluster is inside the box around where each joint it lists takes its rest box. A joint
 // the pose does not have leaves it at rest (`vg_skin_blend`).
 fn posed_cluster(cs: u32, c: VgCluster, extent: VgClusterBounds, ic: InstCtx) -> PosedCluster {
-    if ic.pose.joints == 0u || (c.flags & VG_CLUSTER_FLAG_SKINNED) == 0u {
+    let pose = vg_pose_of(ic.cref.parts);
+    if pose.joints == 0u || (c.flags & VG_CLUSTER_FLAG_SKINNED) == 0u {
         return PosedCluster(bound_cluster(extent, ic.m, 0.0), ic.scale, true, ic.m);
     }
     let skin = vgd_skin(cs, c);
@@ -1222,7 +1226,7 @@ fn posed_cluster(cs: u32, c: VgCluster, extent: VgClusterBounds, ic: InstCtx) ->
     for (var i = 0u; i < min(skin.count, 256u); i++) {
         let joint = vgd_skin_joint(skin, i);
         var m = ic.m;
-        if joint < ic.pose.joints { m = m * vg_rows_matrix(vg_joint_rows(ic.pose.now, joint)); }
+        if joint < pose.joints { m = m * vg_rows_matrix(vg_joint_rows(pose.now, joint)); }
         let b = bound_cluster(extent, m, 0.0);
         out.stretch = max(out.stretch, vg_model_stretch(m));
         if out.rigid {

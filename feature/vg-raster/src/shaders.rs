@@ -143,6 +143,7 @@ pub fn hw_masked_source(binding: helio_mats::MaterialBindingConfig, clip: bool) 
             &alpha,
             helio_mats::vg_alpha::WGSL,
             helio_mats::vg_alpha::UV_WGSL,
+            helio_mesh_api::HASHED_ALPHA_WGSL,
             &file("vg_hw_raster_masked.wgsl", HW_RASTER_MASKED)
         ])
     )
@@ -175,6 +176,7 @@ pub fn sw_masked_source(binding: helio_mats::MaterialBindingConfig, clip: bool) 
             &alpha,
             helio_mats::vg_alpha::WGSL,
             helio_mats::vg_alpha::UV_WGSL,
+            helio_mesh_api::HASHED_ALPHA_WGSL,
             &file("vg_sw_raster_masked.wgsl", SW_RASTER_MASKED)
         ])
     )

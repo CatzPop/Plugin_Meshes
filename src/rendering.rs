@@ -5,7 +5,7 @@
 use engine_backend::scene::ObjectJoinRegistration;
 use engine_backend::scene::pick::PickRegistration;
 use engine_backend::services::memory_owners::MemoryOwnerRegistration;
-use engine_backend::services::vram::VramProviderRegistration;
+use engine_backend::services::vram::{IdleGpuCacheRegistration, VramProviderRegistration};
 use engine_backend::subsystems::render::helio_renderer::RenderHostPartRegistration;
 use engine_backend::subsystems::render::{AnimatedContentRegistration, RenderFeatureRegistration};
 use meshes_component::components::SkinnedLevels;
@@ -114,6 +114,18 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         origin: p.origin(),
         owner: "Mesh impostors",
         claims: meshes_component::impostor_host::vram_claims,
+    });
+    // Atlas textures kept for the next renderer, emptied when a viewport is
+    // freed for a game library, or that library stops (#2349).
+    p.add(IdleGpuCacheRegistration {
+        origin: p.origin(),
+        name: "Mesh impostor atlases",
+        release: || {
+            helio_pass_impostor::release_idle_atlases_at(
+                std::time::Duration::ZERO,
+                std::time::Instant::now(),
+            )
+        },
     });
 
     // The project's `virtual_geometry` settings group.

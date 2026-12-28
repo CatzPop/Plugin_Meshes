@@ -13,8 +13,8 @@
 //! from the totals the GPU found (read back a frame or two later); a frame that
 //! finds more than they hold draws the ones that fit.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use helio_core::graph::ports::{Buffer, Io, Port, PortDecl, Ports};

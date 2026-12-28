@@ -9,6 +9,10 @@
 //
 // Back faces are culled per material: two-sided materials keep them.
 //
+// A composed plant of a table that asks for it (`VG_COMPOSED_HASHED_CUT_OUT`)
+// is cut at the hashed threshold (`mesh_hashed_threshold`), at the uv change of
+// the triangle's screen-space affine map.
+//
 // One workgroup (128 threads) per entry of the masked software bin.
 //
 // Bounded work: as `vg_sw_raster.wgsl` (a pixel box of at most
@@ -20,7 +24,8 @@
 // other's, and each thread walks its cell's square instead of a triangle's box.
 //
 // Requires vg_format.wgsl, vg_bindings.wgsl, vg_decode.wgsl, vg_raster_common.wgsl,
-// vg_cluster_place.wgsl, vg_tile_count.wgsl, vg_cells.wgsl, vg_cell_place.wgsl, the vg_alpha bindings, vg_alpha.wgsl and vg_alpha_uv.wgsl.
+// vg_cluster_place.wgsl, vg_tile_count.wgsl, vg_cells.wgsl, vg_cell_place.wgsl, the vg_alpha
+// bindings, vg_alpha.wgsl, vg_alpha_uv.wgsl and the meshes' `HASHED_ALPHA_WGSL`.
 
 @group(1) @binding(0) var<storage, read_write> sw_keys: array<atomic<u64>>;
 @group(1) @binding(1) var hw_depth: texture_depth_2d;
@@ -54,6 +59,7 @@ fn sw_raster_masked_main(
     let alpha_mat = vga_load(vg_material_of(ctx, cl));
     // A two-sided material that cuts nothing out needs no uv and no texture here.
     let cuts = vga_is_masked(alpha_mat);
+    let hashed = vg_inst_composed(vg_instances[vis.instance]) && (vg_composed_parts.header.forced_level & VG_COMPOSED_HASHED_CUT_OUT) != 0u;
 
     let count_tiles = (vg_params.flags & VG_FLAG_COUNT_TILES) != 0u;
     if (count_tiles) {
@@ -154,6 +160,7 @@ fn sw_raster_masked_main(
             // that covers no pixel center or loses every depth test pays nothing.
             var iw = vec3<f32>(0.0);
             var lod = 0.0;
+            var uv_change = 0.0;
             var alpha_ready = false;
 
             // The share of pixels the triangle's thinned part, or the cell, keeps.
@@ -203,12 +210,26 @@ fn sw_raster_masked_main(
                             px_area = 0.5 * abs(bitcast<f32>(s.a2));
                         }
                         lod = vga_lod_for_area(alpha_mat, uv_area, px_area);
+                        if (hashed) {
+                            let a = vb.xy - va.xy;
+                            let b = vc.xy - va.xy;
+                            let det = a.x * b.y - a.y * b.x;
+                            if (abs(det) > 1.0e-12) {
+                                let across = (e1 * b.y - e2 * a.y) / det;
+                                let down = (e2 * a.x - e1 * b.x) / det;
+                                uv_change = max(length(across), length(down));
+                            }
+                        }
                     }
                     // Alpha test before the race.
                     if (cuts && !cells) {
                         let wgt = c.xyz * iw;
                         let uv = (uva * wgt.x + uvb * wgt.y + uvc * wgt.z) / max(wgt.x + wgt.y + wgt.z, 1.0e-30);
-                        if (vga_rejects(alpha_mat, vga_alpha_level(alpha_mat, uv, lod))) { continue; }
+                        var cut = alpha_mat;
+                        if (hashed) {
+                            cut.cutoff = mesh_hashed_threshold(uv, uv_change);
+                        }
+                        if (vga_rejects(cut, vga_alpha_level(alpha_mat, uv, lod))) { continue; }
                     }
                     let key = (u64(bitcast<u32>(d)) << 32u) | u64(id);
                     atomicMax(&sw_keys[u32(y) * vg_params.width + u32(x)], key);
