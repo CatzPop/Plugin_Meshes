@@ -70,14 +70,15 @@
 
 use std::collections::BTreeMap;
 
-use helio_vg_format::{GpuCluster, CLUSTER_MAX_TRIS, CLUSTER_MAX_VERTS};
+use helio_vg_format::{
+    GpuCluster, CLUSTER_MAX_TRIS, CLUSTER_MAX_VERTS, GROUP_MAX_CLUSTERS_LARGE, PAGE_BYTES,
+};
 
 use crate::cluster::cluster_tris;
 use crate::dag::{ClusterNode, Dag, Group, NONE};
 use crate::math::{bounding_sphere, morton3, morton_frame, sphere_union};
 use crate::mesh::{BuildError, VertexStore};
 use crate::pack::{write_vgeo, BuildOptions};
-use crate::room::{Footprint, Load};
 
 /// Root clusters a hierarchy leaf holds (as `dag`'s roots).
 const ROOT_CHUNK: usize = 8;
@@ -94,6 +95,14 @@ const BUNDLE_PARTS: usize = 256;
 
 /// Most parts one cluster holds: a vertex names its part by a byte, whose 0 is the cluster's own row.
 const CLUSTER_PARTS: usize = GpuCluster::MAX_CLUSTER_PARTS as usize - 1;
+
+/// Clusters one group may hold so its streams surely fit one page (worst case: 128 vertices a
+/// cluster, its indices and part bytes included), as `dag`'s levels.
+fn group_cap(attribute_stride: usize) -> usize {
+    let per_cluster = 64 + 128 * 12 + 128 * attribute_stride + 128 * 6;
+    ((PAGE_BYTES as usize - 1024) * 9 / 10 / per_cluster)
+        .clamp(8, GROUP_MAX_CLUSTERS_LARGE as usize)
+}
 
 /// One level of a part: triangles indexing [`PartChainsInput::positions`], with their material
 /// sections, and the level's error (asset units, as a simplified level's).
@@ -356,11 +365,6 @@ struct Filled<'a> {
     verts: usize,
 }
 
-/// What `filled` takes of a page.
-fn load(footprint: Footprint, filled: &[Filled<'_>]) -> Load {
-    filled.iter().map(|f| footprint.load(f.tris, f.verts)).sum()
-}
-
 /// The clusters of `pieces`: by material, filled in the order of the pieces' ranks, a chunk whole in
 /// one cluster and a new cluster where the next does not fit. So each cluster holds a run of the rank
 /// order, and no two of one material overlap in it but at a part cut into chunks.
@@ -557,8 +561,6 @@ struct Joined {
     level: usize,
     /// Its clusters, of every lane.
     clusters: Vec<u32>,
-    /// What they take of a page.
-    load: Load,
     sphere: [f32; 4],
     error: f32,
 }
@@ -572,7 +574,7 @@ fn bundle_tree(
     bundles: Vec<Vec<usize>>,
     len: usize,
     first_level: u32,
-    footprint: Footprint,
+    cap: usize,
 ) -> Vec<Joined> {
     let mut current: Vec<Joined> = Vec::with_capacity(bundles.len());
     for members in bundles {
@@ -586,11 +588,9 @@ fn bundle_tree(
             .iter()
             .map(|&pi| ready(prepared, pi).errors[0])
             .fold(0.0, f32::max);
-        let filled = fill_level(prepared, &members, 0);
-        let load = load(footprint, &filled);
         let clusters = build.emit(
             prepared,
-            filled,
+            fill_level(prepared, &members, 0),
             Standing {
                 sphere,
                 error,
@@ -602,7 +602,6 @@ fn bundle_tree(
             members,
             level: 0,
             clusters,
-            load,
             sphere,
             error,
         });
@@ -611,18 +610,18 @@ fn bundle_tree(
         // Neighbours joined while what they replace is one group and what they become fits one, at
         // this level and at every one above (a joined bundle is never taken apart again).
         let mut runs: Vec<Vec<Joined>> = Vec::new();
-        let (mut members, mut replaced): (Vec<usize>, Load) = (Vec::new(), Load::default());
+        let (mut members, mut clusters): (Vec<usize>, usize) = (Vec::new(), 0);
         for unit in current {
             members.extend_from_slice(&unit.members);
             let joins = !runs.is_empty()
-                && (replaced + unit.load).fits()
-                && (li..len).all(|l| load(footprint, &fill_level(prepared, &members, l)).fits());
+                && clusters + unit.clusters.len() <= cap
+                && (li..len).all(|l| fill_level(prepared, &members, l).len() <= cap);
             if !joins {
                 runs.push(Vec::new());
                 members.clone_from(&unit.members);
-                replaced = Load::default();
+                clusters = 0;
             }
-            replaced = replaced + unit.load;
+            clusters += unit.clusters.len();
             runs.last_mut().expect("a run was just made").push(unit);
         }
         current = Vec::with_capacity(runs.len());
@@ -656,7 +655,6 @@ fn bundle_tree(
             } else {
                 build.consume(consumed, level - 1, sphere, error)
             };
-            let load = load(footprint, &filled);
             let clusters = build.emit(
                 prepared,
                 filled,
@@ -676,7 +674,6 @@ fn bundle_tree(
                 members,
                 level: li,
                 clusters,
-                load,
                 sphere,
                 error,
             });
@@ -694,7 +691,6 @@ fn lane_chains(
     lanes: Vec<Lane>,
     len: usize,
     first_level: u32,
-    footprint: Footprint,
 ) -> Joined {
     let sphere = bundle
         .iter()
@@ -708,7 +704,7 @@ fn lane_chains(
             .map(|&pi| ready(prepared, pi).errors[li])
             .fold(0.0, f32::max)
     }));
-    let (mut coarsest, mut coarsest_load) = (Vec::new(), Load::default());
+    let mut coarsest = Vec::new();
     for lane in &lanes {
         let mut producer = NONE;
         for li in 0..len {
@@ -717,7 +713,6 @@ fn lane_chains(
                 continue;
             }
             let level = first_level + li as u32;
-            let load = load(footprint, &filled);
             let clusters = build.emit(
                 prepared,
                 filled,
@@ -736,7 +731,6 @@ fn lane_chains(
             }
             if li + 1 == len {
                 coarsest.extend(clusters);
-                coarsest_load = coarsest_load + load;
             } else {
                 producer = build.consume(clusters, level, sphere, errors[li + 1]);
             }
@@ -746,7 +740,6 @@ fn lane_chains(
         members: bundle,
         level: len - 1,
         clusters: coarsest,
-        load: coarsest_load,
         sphere,
         error: errors[len - 1],
     }
@@ -760,6 +753,7 @@ fn pack_coarsest(
     prepared: &[Option<Prepared>],
     coarsest: Vec<(u32, Joined)>,
     top: &mut u32,
+    cap: usize,
 ) -> Vec<u32> {
     let mut by_class: BTreeMap<u32, Vec<Joined>> = BTreeMap::new();
     for (class, c) in coarsest {
@@ -785,13 +779,13 @@ fn pack_coarsest(
             .collect();
         order.sort_by_key(|&(code, i, _)| (code, i));
         let mut pack: Vec<Joined> = Vec::new();
-        let mut load = Load::default();
+        let mut clusters = 0usize;
         for (_, _, c) in order {
-            if !pack.is_empty() && !(load + c.load).fits() {
+            if !pack.is_empty() && clusters + c.clusters.len() > cap {
                 packs.push(std::mem::take(&mut pack));
-                load = Load::default();
+                clusters = 0;
             }
-            load = load + c.load;
+            clusters += c.clusters.len();
             pack.push(c);
         }
         packs.push(pack);
@@ -806,7 +800,7 @@ fn pack_coarsest(
             .collect();
         // One bundle has nothing to share, and a level too large for one group (a bundle of many
         // lanes) keeps its own clusters.
-        if pack.len() < 2 || !pack.iter().map(|c| c.load).sum::<Load>().fits() {
+        if pack.len() < 2 || consumed.len() > cap {
             roots.extend(consumed);
             continue;
         }
@@ -928,7 +922,7 @@ pub fn part_chain_dag(input: &PartChainsInput<'_>) -> Result<(Dag, Vec<PartRow>)
         }));
     }
 
-    let footprint = Footprint::new(input.attribute_stride, false, true);
+    let cap = group_cap(input.attribute_stride);
     let mut coarsest: Vec<(u32, Joined)> = Vec::new();
     // Bundles that fit a group at every level, by class and chain length: these join.
     let mut joining: BTreeMap<(u32, usize), Vec<Vec<usize>>> = BTreeMap::new();
@@ -942,7 +936,7 @@ pub fn part_chain_dag(input: &PartChainsInput<'_>) -> Result<(Dag, Vec<PartRow>)
             input.parts[bundle[0]].class,
             input.parts[bundle[0]].levels.len(),
         );
-        match split_lanes(&build.dag.vs, &prepared, &bundle, len, footprint)? {
+        match split_lanes(&build.dag.vs, &prepared, &bundle, len, cap)? {
             None => joining.entry((class, len)).or_default().push(bundle),
             Some(lanes) => coarsest.push((
                 class,
@@ -953,23 +947,15 @@ pub fn part_chain_dag(input: &PartChainsInput<'_>) -> Result<(Dag, Vec<PartRow>)
                     lanes,
                     len,
                     top + 1 - len as u32,
-                    footprint,
                 ),
             )),
         }
     }
     for ((class, len), run) in joining {
         coarsest.extend(
-            bundle_tree(
-                &mut build,
-                &prepared,
-                run,
-                len,
-                top + 1 - len as u32,
-                footprint,
-            )
-            .into_iter()
-            .map(|unit| (class, unit)),
+            bundle_tree(&mut build, &prepared, run, len, top + 1 - len as u32, cap)
+                .into_iter()
+                .map(|unit| (class, unit)),
         );
     }
     coarsest.retain(|(_, unit)| !unit.clusters.is_empty());
@@ -977,7 +963,7 @@ pub fn part_chain_dag(input: &PartChainsInput<'_>) -> Result<(Dag, Vec<PartRow>)
         return Err(BuildError::EmptyMesh);
     }
     let mut top = top;
-    let mut roots = pack_coarsest(&mut build, &prepared, coarsest, &mut top);
+    let mut roots = pack_coarsest(&mut build, &prepared, coarsest, &mut top, cap);
     let Build {
         mut dag, mut rows, ..
     } = build;
@@ -1037,17 +1023,10 @@ pub fn part_chain_dag(input: &PartChainsInput<'_>) -> Result<(Dag, Vec<PartRow>)
                 .map(|(&c, &p)| (morton3(p, frame), c))
                 .collect();
             order.sort_unstable();
-            let mut chunks: Vec<Vec<u32>> = Vec::new();
-            let mut held = Load::default();
-            for &(_, c) in &order {
-                let more = footprint.load_of(&dag.clusters[c as usize].tris);
-                if chunks.is_empty() || !(held + more).fits() {
-                    chunks.push(Vec::new());
-                    held = Load::default();
-                }
-                chunks.last_mut().expect("a chunk was just made").push(c);
-                held = held + more;
-            }
+            let chunks: Vec<Vec<u32>> = order
+                .chunks(cap)
+                .map(|chunk| chunk.iter().map(|&(_, c)| c).collect())
+                .collect();
             // The merged triangles in the same order, an equal share a chunk.
             let mut tris: Vec<(u64, u32, [u32; 3])> = Vec::new();
             for (&mat, ts) in &by_mat {
@@ -1194,13 +1173,13 @@ fn split_lanes(
     prepared: &[Option<Prepared>],
     bundle: &[usize],
     len: usize,
-    footprint: Footprint,
+    cap: usize,
 ) -> Result<Option<Vec<Lane>>, BuildError> {
-    let needed = (0..len)
-        .map(|li| load(footprint, &fill_level(prepared, bundle, li)).groups())
+    let biggest = (0..len)
+        .map(|li| fill_level(prepared, bundle, li).len())
         .max()
         .unwrap_or(0);
-    if needed <= 1 {
+    if biggest <= cap {
         return Ok(None);
     }
     let centroid = |t: &[u32; 3]| {
@@ -1229,7 +1208,7 @@ fn split_lanes(
         .unwrap_or(0);
     let mut along: Vec<f32> = finest.iter().map(|c| c[axis]).collect();
     along.sort_by(f32::total_cmp);
-    let mut count = needed;
+    let mut count = biggest.div_ceil(cap).max(2);
     while count <= MAX_LANES {
         let cuts: Vec<f32> = (1..count)
             .map(|i| along[(i * along.len() / count).min(along.len() - 1)])
@@ -1259,7 +1238,7 @@ fn split_lanes(
         }
         if lanes
             .iter()
-            .all(|lane| (0..len).all(|li| load(footprint, &fill_lane(prepared, lane, li)).fits()))
+            .all(|lane| (0..len).all(|li| fill_lane(prepared, lane, li).len() <= cap))
         {
             return Ok(Some(
                 lanes
@@ -1493,24 +1472,15 @@ mod tests {
             merged: &[],
         };
         let (dag, rows) = part_chain_dag(&input).expect("dag");
-        let footprint = Footprint::new(input.attribute_stride, false, true);
-        let load_of = |clusters: &[u32]| {
-            clusters
-                .iter()
-                .map(|&c| footprint.load_of(&dag.clusters[c as usize].tris))
-                .sum::<Load>()
-        };
+        let cap = group_cap(input.attribute_stride);
         assert!(
-            dag.groups.iter().all(|g| load_of(&g.clusters).fits()),
+            dag.groups.iter().all(|g| g.clusters.len() <= cap),
             "every group fits a page"
         );
-        let level0: Vec<u32> = (0..dag.clusters.len() as u32)
-            .filter(|&c| dag.clusters[c as usize].level == 0)
-            .collect();
+        let level0 = dag.clusters.iter().filter(|c| c.level == 0).count();
         assert!(
-            !load_of(&level0).fits(),
-            "the finest level needed lanes: {} clusters",
-            level0.len()
+            level0 > cap,
+            "the finest level needed lanes: {level0} clusters, cap {cap}"
         );
         for c in &dag.clusters {
             let li = c.level as usize;
@@ -1849,15 +1819,9 @@ mod tests {
             merged: &[],
         };
         let (dag, rows) = part_chain_dag(&input).expect("dag");
-        let footprint = Footprint::new(input.attribute_stride, false, true);
-        let load_of = |clusters: &[u32]| {
-            clusters
-                .iter()
-                .map(|&c| footprint.load_of(&dag.clusters[c as usize].tris))
-                .sum::<Load>()
-        };
+        let cap = group_cap(input.attribute_stride);
         assert!(
-            dag.groups.iter().all(|g| load_of(&g.clusters).fits()),
+            dag.groups.iter().all(|g| g.clusters.len() <= cap),
             "every group fits a page"
         );
         let at = |level: u32| dag.clusters.iter().filter(move |c| c.level == level);
@@ -1981,7 +1945,7 @@ mod tests {
             })
             .count();
         assert!(
-            coarsest.len() >= 3000 / 64 && coarsest.len() >= 8 * bundles,
+            coarsest.len() >= 3000 / 42 && coarsest.len() >= 12 * bundles,
             "{} clusters in {bundles} bundles",
             coarsest.len()
         );
@@ -2166,13 +2130,7 @@ mod tests {
             part_rows,
             "every part's level once"
         );
-        let footprint = Footprint::new(input.attribute_stride, false, true);
-        let load_of = |clusters: &[u32]| {
-            clusters
-                .iter()
-                .map(|&c| footprint.load_of(&dag.clusters[c as usize].tris))
-                .sum::<Load>()
-        };
+        let cap = group_cap(input.attribute_stride);
         // Levels: the leaves' 0, 1 and 2, then the merged 3 and 4.
         let at = |level: u32| {
             dag.clusters
@@ -2181,8 +2139,8 @@ mod tests {
                 .filter(move |(_, c)| c.level == level)
         };
         assert!(
-            !load_of(&at(2).map(|(i, _)| i as u32).collect::<Vec<_>>()).fits(),
-            "enough bundle roots for several chunks: {}",
+            at(2).count() > cap,
+            "enough bundle roots for several chunks: {}, cap {cap}",
             at(2).count()
         );
         let sphere = at(3).next().expect("a merged cluster").1.sphere;
@@ -2196,7 +2154,7 @@ mod tests {
                     && g.error == 0.1
                     && g.sphere == sphere
                     && g.level == 2
-                    && load_of(&g.clusters).fits()
+                    && g.clusters.len() <= cap
             );
             assert!(
                 !g.produced.is_empty(),

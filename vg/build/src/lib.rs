@@ -36,7 +36,6 @@ mod part_chains;
 mod partition;
 mod parts;
 mod reader;
-mod room;
 mod simplify;
 mod skin;
 mod thin;
@@ -82,10 +81,11 @@ pub use skin::Skin;
 /// Revision 19 is that with plants' middle levels (`thin`) and the cover of thin shapes kept.
 /// Revision 20 leaves out triangles that fell onto an edge, which kept what is around them
 /// from being simplified.
-/// Revision 22 (21 was never merged) leaves out specks, such as closed leaf stalks, also
-/// from groups that simplified well enough, and measures a two-sided sheet as wide as one side.
-/// Revision 24 (23 was never merged) fills the clusters of loose pieces.
-/// Revision 25 goes on in volume cells where a mesh of loose pieces takes fewer of them.
+/// Revision 22 (21 is taken by work not yet merged) leaves out specks, such as closed leaf
+/// stalks, also from groups that simplified well enough, and measures a two-sided sheet
+/// as wide as one side.
+/// Revision 25 (23 and 24 were never merged) goes on in volume cells where a mesh of loose
+/// pieces takes fewer of them.
 pub const COOK_REVISION: u32 = 25;
 
 pub fn is_current_cook(header: &helio_vg_format::VgeoHeader) -> bool {
