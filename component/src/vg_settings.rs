@@ -1,6 +1,6 @@
 //! The project's `virtual_geometry` settings group: static meshes drawn as clusters of triangles
 //! streamed at the detail each one's size on screen needs (plan:
-//! `.agents/plans/virtual-geometry.md` sections 3 item 5 and 7).
+//! `docs/public/docs/engine-dev/geometry/virtual-geometry.md` sections 3 item 5 and 7).
 //!
 //! [`VirtualGeometrySettings`] is the typed view the renderer's integration reads every frame and
 //! pushes to the passes; the renderer maps [`VirtualGeometryMode`] onto `helio_vg_format::VgMode`.

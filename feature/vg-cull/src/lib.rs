@@ -1,4 +1,4 @@
-//! Virtual geometry GPU culling and selection (plan: `.agents/plans/virtual-geometry.md`
+//! Virtual geometry GPU culling and selection (plan: `docs/public/docs/engine-dev/geometry/virtual-geometry.md`
 //! sections 2.1, 4, 5.3).
 //!
 //! One instance-agnostic traversal answers "which clusters of which instances

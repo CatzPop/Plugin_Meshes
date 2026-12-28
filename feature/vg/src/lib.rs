@@ -1,4 +1,4 @@
-//! Graph glue for virtual geometry (plan `.agents/plans/virtual-geometry.md`
+//! Graph glue for virtual geometry (plan `docs/public/docs/engine-dev/geometry/virtual-geometry.md`
 //! section 9, T10): the pass set, its order, and the two small passes that tie
 //! the streaming store to the graph.
 //!
