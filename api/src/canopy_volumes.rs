@@ -47,7 +47,8 @@ impl std::fmt::Debug for CanopyVolumes {
 
 /// Whether `volume` is within `radius` of `eye` (the distance to the box, not to its centre).
 pub fn volume_within(volume: &CanopyVolume, eye: [f64; 3], radius: f32) -> bool {
-    box_distance_squared(volume.center, volume.half_extents, eye) <= f64::from(radius) * f64::from(radius)
+    box_distance_squared(volume.center, volume.half_extents, eye)
+        <= f64::from(radius) * f64::from(radius)
 }
 
 /// How far `eye` is from the box of `half_extents` about `center`, squared (0 inside).

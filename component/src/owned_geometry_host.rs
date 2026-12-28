@@ -24,7 +24,7 @@
 //! geometry for owners is a separate publication (`virtual_geometry_host`).
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use engine_backend::scene::SharedScene;
@@ -42,9 +42,10 @@ use pulsar_scenedb::{Entity, World};
 
 use crate::clade_settings::CladeSettings;
 use crate::clade_view::CladeView;
-use crate::components::{MeshAssetPath, StaticMeshComponent, StaticMeshDraw};
+use crate::components::{MeshAssetPath, StaticMeshComponent, StaticMeshDraw, key_words};
 use crate::mesh_materials::MeshMaterials;
 use crate::owned_composed_host::ComposedHolder;
+use crate::set_shadow_proxy::{ShadowProxy, shadow_proxy};
 use crate::virtual_geometry_instances::Output;
 
 const SECTION_ROW_BYTES: u64 = std::mem::size_of::<StaticObjectRow>() as u64;
@@ -104,6 +105,9 @@ fn wants_plant(clade_on: bool, wants: &[OwnedGeometryWant]) -> bool {
 struct ResolvedMesh {
     mesh: OwnedMesh,
     sections: Vec<Resolved>,
+    /// The box that stands for the mesh in a far or crowded shadow
+    /// ([`crate::set_shadow_proxy`]); none where a section cuts out or is not drawn.
+    proxy: Option<ShadowProxy>,
 }
 
 /// What is found once of a holder's mesh, from its vertices.
@@ -112,6 +116,32 @@ struct Extents {
     spheres: Vec<[f32; 4]>,
     min: [f32; 3],
     max: [f32; 3],
+    /// Its box, once asked for (the inner `None`: none stands for it).
+    proxy: Option<Option<ShadowProxy>>,
+}
+
+/// On an entity a host made in the scene (its holders, its wants): dead once that host is (its
+/// renderer was dropped).
+pub(crate) struct HeldBy(pub(crate) Weak<()>);
+
+/// The entities of hosts that are gone: nothing else would ever let go of their meshes.
+fn abandoned_holders(world: &World) -> Vec<Entity> {
+    world
+        .query::<&HeldBy>()
+        .filter(|(_, held)| held.0.strong_count() == 0)
+        .map(|(entity, _)| entity)
+        .collect()
+}
+
+fn despawn_abandoned(scene: &SharedScene) {
+    let abandoned = abandoned_holders(&scene.read().world);
+    if abandoned.is_empty() {
+        return;
+    }
+    let mut scene = scene.write();
+    for holder in abandoned {
+        scene.world.despawn(holder);
+    }
 }
 
 /// The mesh a holder entity stands for.
@@ -165,6 +195,8 @@ pub struct OwnedGeometryHost {
     /// When each unwanted holder was first seen unwanted ([`expire`]).
     idle: HashMap<u128, Instant>,
     table: Arc<Mutex<Table>>,
+    /// Lives as long as this host ([`HeldBy`]).
+    alive: Arc<()>,
     link: OwnedGeometryLink,
     clade: CladeSettings,
     /// The scene's [`CladeView`] the table was last laid out for.
@@ -257,6 +289,7 @@ fn resolve(
             spheres,
             min: min.to_array(),
             max: max.to_array(),
+            proxy: None,
         }
     });
     let mut out = Vec::with_capacity(sections.len());
@@ -312,7 +345,29 @@ fn resolve(
             bucket,
         });
     }
+    // A box has no uvs to cut leaves out by, and draws every part of the mesh or none.
+    let solid = out.iter().all(|section| {
+        section.bucket == ShadingBucket::Opaque
+            && section.template.index_count != 0
+            && (section.material_class >> 16) & helio_mats::FLAG_ALPHA_TEST == 0
+    });
+    let proxy = if solid {
+        *extents.proxy.get_or_insert_with(|| {
+            let drawn: Vec<u32> = sections
+                .iter()
+                .flat_map(|section| {
+                    let first = section.first_index as usize;
+                    &mesh.indices[first..first + section.index_count as usize]
+                })
+                .copied()
+                .collect();
+            shadow_proxy(&mesh.vertices, &drawn)
+        })
+    } else {
+        None
+    };
     Some(ResolvedMesh {
+        proxy,
         mesh: OwnedMesh {
             first_index: indices.offset,
             index_count: indices.count,
@@ -399,6 +454,28 @@ impl OwnedGeometryHost {
         wanted
     }
 
+    /// Whether this renderer's table has the composed plant of the mesh with `key` resident. A
+    /// want's `plant_ready` says it for whichever of the scene's renderers laid its table out
+    /// last.
+    pub(crate) fn plant_drawn(&self, key: u128) -> bool {
+        let key = key_words(key);
+        let table = self.table.lock().unwrap_or_else(|p| p.into_inner());
+        table
+            .rows
+            .iter()
+            .any(|row| row.key == key && row.asset_slot != OWNED_GEOMETRY_NOT_READY)
+    }
+
+    /// The clusters the plant of the mesh with `key` puts in the cull with all its placements in
+    /// view, at their coarsest; 0: not known.
+    pub(crate) fn plant_clusters(&self, key: u128) -> u32 {
+        let key = key_words(key);
+        let table = self.table.lock().unwrap_or_else(|p| p.into_inner());
+        let row = table.rows.iter().position(|row| row.key == key);
+        row.and_then(|row| table.composed.get(row))
+            .map_or(0, |plant| plant.placement_clusters)
+    }
+
     /// Whether an owner wants a mesh as a composed plant (a layer that draws Clades).
     pub fn wants_plants(&self) -> bool {
         self.holders
@@ -426,6 +503,7 @@ impl OwnedGeometryHost {
         runtime: &VgRuntime,
         clade: CladeSettings,
     ) {
+        despawn_abandoned(scene);
         let view = CladeView::of(&scene.read().world);
         if clade != self.clade || view != self.viewed {
             let rows_change = clade != self.clade || view.only != self.viewed.only;
@@ -484,6 +562,7 @@ impl OwnedGeometryHost {
                         mesh.virtual_geometry =
                             wants.iter().any(OwnedGeometryWant::wants_virtual_geometry);
                         world.insert(entity, mesh);
+                        world.insert(entity, HeldBy(Arc::downgrade(&self.alive)));
                         // Its plant, where an owner draws it as one, is made below with every other holder's.
                         self.holders.insert(
                             key,
@@ -603,6 +682,7 @@ impl OwnedGeometryHost {
             let ResolvedMesh {
                 mesh,
                 sections: resolved,
+                ..
             } = holder.resolved.as_ref().expect("filtered above");
             let first = sections.len() as u32;
             // A resident plant: its placements (with their bounds) and its proxy, its materials onto the
@@ -747,6 +827,11 @@ impl OwnedGeometryHost {
             .flat_map(|mesh| mesh.sections.iter().map(|section| &section.template))
     }
 
+    /// The box that stands for a resolved mesh in shadows, where one does.
+    pub(crate) fn shadow_proxy(&self, key: u128) -> Option<ShadowProxy> {
+        self.holders.get(&key)?.resolved.as_ref()?.proxy
+    }
+
     /// How many distinct meshes owners hold (resident or not).
     pub fn holders(&self) -> usize {
         self.holders.len()
@@ -846,8 +931,14 @@ impl SceneDerivation for OwnedGeometryPublisher {
                     } else {
                         0
                     }
-                    | table.clade.crown.flags(),
-                forced_level: table.clade.force_level,
+                    | table.clade.crown.flags()
+                    | helio_vg_format::composed::shade_lift_flags(table.clade.shade_lift),
+                forced_level: table.clade.force_level
+                    | if table.clade.dotted_leaf_edges {
+                        helio_vg_format::composed::HASHED_CUT_OUT
+                    } else {
+                        0
+                    },
                 highlight: table.highlight,
             };
             ctx.queue
@@ -870,6 +961,19 @@ impl SceneDerivation for OwnedGeometryPublisher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plant_is_drawn_only_from_a_row_with_a_resident_asset() {
+        let host = OwnedGeometryHost::new();
+        let (resident, loading) = (1u128 << 90 | 5, 1u128 << 90 | 6);
+        host.table.lock().unwrap_or_else(|p| p.into_inner()).rows = vec![
+            OwnedGeometryRow::new(resident, 3, 0, 1, 1.0),
+            OwnedGeometryRow::new(loading, OWNED_GEOMETRY_NOT_READY, 1, 1, 1.0),
+        ];
+        assert!(host.plant_drawn(resident));
+        assert!(!host.plant_drawn(loading));
+        assert!(!host.plant_drawn(7), "a mesh without a row");
+    }
 
     /// The composed part table binds at the shaders' smallest size (`VgComposedTable`: a header and
     /// one part row) before any plant is laid out. With Clade on and the project's virtual geometry
@@ -983,6 +1087,19 @@ mod tests {
             "past the grace: released"
         );
         assert!(idle.is_empty(), "a released holder's time goes with it");
+    }
+
+    #[test]
+    fn the_entities_of_a_host_that_is_gone_are_abandoned() {
+        let mut world = World::new();
+        let alive = Arc::new(());
+        let (kept, left) = (world.spawn(), world.spawn());
+        world.insert(kept, HeldBy(Arc::downgrade(&alive)));
+        let gone = Arc::new(());
+        world.insert(left, HeldBy(Arc::downgrade(&gone)));
+        assert!(abandoned_holders(&world).is_empty());
+        drop(gone);
+        assert_eq!(abandoned_holders(&world), [left]);
     }
 
     #[test]

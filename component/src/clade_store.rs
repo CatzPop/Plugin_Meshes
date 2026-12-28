@@ -638,7 +638,7 @@ pub fn derive_failure(name: &str) -> Option<String> {
 }
 
 #[cfg(feature = "prepare")]
-pub use deriving::{MeshData, derive, derive_and_store};
+pub use deriving::{MeshData, check_authored, derive, derive_and_store};
 #[cfg(feature = "prepare")]
 pub(crate) use deriving::{is_foliage, source_vertex};
 
@@ -946,6 +946,222 @@ mod deriving {
         found
     }
 
+    /// The mesh file `bytes` as the mesh is drawn: a native file decoded from the bytes given (with the uv
+    /// it is given when it has none), any other through the loader.
+    fn drawn_mesh(mesh: &Path, bytes: &[u8]) -> Option<crate::mesh_cache::MeshAssetUpload> {
+        if mesh.extension().and_then(|e| e.to_str()) == Some("mesh") {
+            crate::mesh_cache::decode_asset(bytes).map(|(mut asset, _)| {
+                crate::mesh_cache::ensure_uv0(&mut asset.geometry);
+                asset
+            })
+        } else {
+            crate::mesh_files::load_mesh_asset_upload(mesh)
+        }
+    }
+
+    /// How far the surface of one kind (bark, leaves) of an authored source may be from its mesh's before the
+    /// two are called different plants: what a Clade may cover over its mesh from below (Plugin_Meshes#50).
+    const AREA_TOLERANCE: f64 = 0.05;
+
+    /// Twice the area of the triangle with these edges.
+    fn twice_area(a: glam::Vec3, b: glam::Vec3) -> f64 {
+        f64::from(a.cross(b).length())
+    }
+
+    fn linear(m: &helio_clade_format::source::Affine) -> glam::Mat3 {
+        glam::Mat3::from_cols_array_2d(&std::array::from_fn(|c| std::array::from_fn(|r| m[r][c])))
+    }
+
+    /// The square metres of bark and of leaves `source` draws, every placement counted.
+    fn source_areas(source: &helio_clade_format::source::PlantSource) -> [f64; 2] {
+        let mut areas = [0.0f64; 2];
+        for placement in &source.placements {
+            let Some(prototype) = source.prototypes.get(placement.prototype as usize) else {
+                continue;
+            };
+            for piece in &prototype.pieces {
+                let Some(mesh) = source.meshes.get(piece.mesh as usize) else {
+                    continue;
+                };
+                let turn = linear(&placement.transform) * linear(&piece.transform);
+                for (triangle, &material) in mesh.triangles.iter().zip(&mesh.triangle_material) {
+                    let [a, b, c] = triangle.map(|i| {
+                        glam::Vec3::from(
+                            mesh.vertices
+                                .get(i as usize)
+                                .map_or([0.0; 3], |v| v.position),
+                        )
+                    });
+                    let leaf = source
+                        .materials
+                        .get(material as usize)
+                        .is_some_and(|m| m.role == MaterialRole::Foliage);
+                    areas[usize::from(leaf)] += 0.5 * twice_area(turn * (b - a), turn * (c - a));
+                }
+            }
+        }
+        areas
+    }
+
+    /// The same of a flat mesh.
+    fn mesh_areas(
+        data: &MeshData<'_>,
+        triangle_material: &[u32],
+        materials: &[SourceMaterial],
+    ) -> [f64; 2] {
+        let mut areas = [0.0f64; 2];
+        for (triangle, &material) in data.indices.chunks_exact(3).zip(triangle_material) {
+            let [a, b, c] = std::array::from_fn(|k| {
+                let vertex = data.vertices.get(triangle[k] as usize);
+                glam::Vec3::from(vertex.map_or([0.0; 3], |v| v.position))
+            });
+            let leaf = materials
+                .get(material as usize)
+                .is_some_and(|m| m.role == MaterialRole::Foliage);
+            areas[usize::from(leaf)] += 0.5 * twice_area(b - a, c - a);
+        }
+        areas
+    }
+
+    /// What differs between the bark and leaf areas of a source and of its mesh: `None` while both are
+    /// within [`AREA_TOLERANCE`].
+    fn mismatch(source: [f64; 2], mesh: [f64; 2]) -> Option<String> {
+        let differs: Vec<String> = ["bark", "leaves"]
+            .into_iter()
+            .zip(source.into_iter().zip(mesh))
+            .filter(|&(_, (s, m))| (s - m).abs() > AREA_TOLERANCE * s.max(m))
+            .map(|(what, (s, m))| {
+                format!("{what}: {s:.1} m2 in the plant source, {m:.1} m2 in the mesh")
+            })
+            .collect();
+        (!differs.is_empty()).then(|| differs.join("; "))
+    }
+
+    /// Whether the authored source beside the mesh at `mesh` still draws that mesh's plant: what differs, or
+    /// `None`. Nothing is held to the mesh but this: an authored source is cooked as it is, so one that is
+    /// another export of the plant draws branches and leaves the mesh does not have. `None` too where a
+    /// material's cut-out is not read, as bark and leaves cannot be told apart then.
+    pub fn check_authored(
+        project: &Path,
+        source: &helio_clade_format::source::PlantSource,
+        mesh: &Path,
+    ) -> Result<Option<String>, String> {
+        let bytes = engine_fs::virtual_fs::read_file(mesh)
+            .map_err(|e| format!("{}: {e}", mesh.display()))?;
+        let asset = drawn_mesh(mesh, &bytes)
+            .ok_or_else(|| format!("{}: not a mesh this build reads", mesh.display()))?;
+        drop(bytes);
+        let data = MeshData {
+            vertices: &asset.geometry.vertices,
+            indices: &asset.geometry.indices,
+            sections: &asset.sections,
+            slots: &asset.material_slots,
+        };
+        let mut stamp = DerivedStamp {
+            derive_revision: DERIVE_REVISION,
+            cook_revision: COOK_REVISION,
+            mesh_bytes: 0,
+            mesh_modified: 0,
+            mesh_hash: 0,
+            source_hash: 0,
+            failure: None,
+            leafless: false,
+            second_uv: Vec::new(),
+            uncut: Vec::new(),
+            read: Vec::new(),
+        };
+        let surfaces = surfaces(project, &data, &mut stamp);
+        if !stamp.uncut.is_empty() {
+            return Ok(None);
+        }
+        let (triangle_material, materials) = materials_of(&data, &surfaces);
+        Ok(mismatch(
+            source_areas(source),
+            mesh_areas(&data, &triangle_material, &materials),
+        ))
+    }
+
+    #[cfg(test)]
+    mod match_tests {
+        use super::*;
+        use helio_clade_format::source::{
+            IDENTITY, Piece, Placement, PlantSource, Prototype, SourceMesh,
+        };
+
+        fn material(role: MaterialRole) -> SourceMaterial {
+            SourceMaterial {
+                name: String::new(),
+                role,
+                albedo: String::new(),
+                base_color: [1.0; 3],
+                alpha_cutoff: None,
+                two_sided: false,
+                opacity: None,
+            }
+        }
+
+        /// A right triangle of 0.5 m2 of bark, placed `bark` times, and one of leaf, placed once at twice
+        /// the size.
+        fn source(bark: usize) -> PlantSource {
+            let triangle = |material| SourceMesh {
+                vertices: [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+                    .map(|position| SourceVertex {
+                        position,
+                        normal: [0.0, 0.0, 1.0],
+                        uv: [0.0; 2],
+                    })
+                    .to_vec(),
+                triangles: vec![[0, 1, 2]],
+                triangle_material: vec![material],
+            };
+            let piece = |mesh, transform| Prototype {
+                pieces: vec![Piece { mesh, transform }],
+            };
+            let twice = [
+                [2.0, 0.0, 0.0, 5.0],
+                [0.0, 2.0, 0.0, 0.0],
+                [0.0, 0.0, 2.0, 0.0],
+            ];
+            PlantSource {
+                materials: vec![
+                    material(MaterialRole::Solid),
+                    material(MaterialRole::Foliage),
+                ],
+                meshes: vec![triangle(0), triangle(1)],
+                prototypes: vec![piece(0, IDENTITY), piece(1, twice)],
+                placements: (0..bark)
+                    .map(|_| Placement {
+                        prototype: 0,
+                        transform: IDENTITY,
+                    })
+                    .chain([Placement {
+                        prototype: 1,
+                        transform: IDENTITY,
+                    }])
+                    .collect(),
+            }
+        }
+
+        /// A source whose bark is more than the mesh's is named with both areas; the leaves, which agree,
+        /// are not. Areas count every placement at its size.
+        #[test]
+        fn a_source_with_more_bark_than_its_mesh_is_another_plant() {
+            let areas = source_areas(&source(3));
+            assert!(
+                (areas[0] - 1.5).abs() < 1e-6 && (areas[1] - 2.0).abs() < 1e-6,
+                "{areas:?}"
+            );
+            assert_eq!(mismatch(areas, areas), None);
+            assert_eq!(mismatch(areas, [1.45, 2.05]), None, "within the tolerance");
+            let found = mismatch(areas, [1.0, 2.0]).expect("half again as much bark");
+            assert!(
+                found.contains("bark: 1.5 m2") && !found.contains("leaves"),
+                "{found}"
+            );
+            assert!(mismatch(areas, [1.5, 1.7]).is_some_and(|m| m.contains("leaves")));
+        }
+    }
+
     fn stamp_path(derived: &Path) -> PathBuf {
         derived.with_extension(DERIVED_STAMP_EXTENSION)
     }
@@ -1235,16 +1451,8 @@ mod deriving {
                 };
             }
         }
-        // As the mesh is drawn: a native file decoded from the bytes just hashed (with the uv it is given when it
-        // has none), any other through the loader.
-        let asset = if mesh.extension().and_then(|e| e.to_str()) == Some("mesh") {
-            crate::mesh_cache::decode_asset(&bytes).map(|(mut asset, _)| {
-                crate::mesh_cache::ensure_uv0(&mut asset.geometry);
-                asset
-            })
-        } else {
-            crate::mesh_files::load_mesh_asset_upload(mesh)
-        };
+        // As the mesh is drawn, decoded from the bytes just hashed.
+        let asset = drawn_mesh(mesh, &bytes);
         let asset =
             asset.ok_or_else(|| format!("{}: not a mesh this build reads", mesh.display()))?;
         drop(bytes);

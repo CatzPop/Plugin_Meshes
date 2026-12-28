@@ -1,13 +1,18 @@
-//! What the batch's texture feedback draws ([`FeedbackDrawsPass`]): of every
-//! culled record, the part of its instances this run measures
+//! What the texture feedback draws of the batch ([`FeedbackDrawsPass`]) and
+//! of the offered instances ([`ClassicFeedbackDrawsPass`]): of every indirect
+//! record, the part of its instances this run measures
 //! (`helio_mats::feedback::FeedbackSlice`), so the pass costs a share of the
 //! geometry it mirrors, the same in every frame.
+
+use std::sync::{Arc, Mutex};
 
 use helio_core::graph::ports::{Contract, Io, Opt, Port, PortDecl, Ports, Value};
 use helio_core::{
     PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
 };
-use helio_mesh_api::{CulledBatchFrameData, DrawSegments, CULLED_BATCH};
+use helio_mesh_api::{
+    ClassicSourceBuffers, ClassicSources, CulledBatchFrameData, DrawSegments, CULLED_BATCH,
+};
 
 /// Bytes of one indirect draw (`DrawIndexedIndirectArgs`).
 const DRAW_BYTES: u64 = std::mem::size_of::<helio_mesh_api::DrawIndexedIndirectArgs>() as u64;
@@ -50,7 +55,8 @@ struct Params {
 pub struct SliceProgram {
     pipeline: helio_core::shader::DeferredCompute,
     params: wgpu::Buffer,
-    bind: helio_core::CachedBindGroup,
+    /// One group a slot ([`Self::record_slot`]): each keeps its own buffers.
+    binds: Vec<helio_core::CachedBindGroup>,
 }
 
 impl SliceProgram {
@@ -79,7 +85,7 @@ impl SliceProgram {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
-            bind: Default::default(),
+            binds: Vec::new(),
         }
     }
 
@@ -108,7 +114,25 @@ impl SliceProgram {
         draws: &wgpu::Buffer,
         sliced: &wgpu::Buffer,
     ) {
-        let group = self.bind.get_or_create(
+        self.record_slot(device, pass, 0, records, draws, sliced);
+    }
+
+    /// [`Self::record`] for one of several record buffers sliced with the same
+    /// parameters: `slot` names the buffer pair, so that its bind group is
+    /// kept while the others are recorded.
+    pub fn record_slot(
+        &mut self,
+        device: &wgpu::Device,
+        pass: &mut helio_core::ComputeCmds<'_>,
+        slot: usize,
+        records: u32,
+        draws: &wgpu::Buffer,
+        sliced: &wgpu::Buffer,
+    ) {
+        if self.binds.len() <= slot {
+            self.binds.resize_with(slot + 1, Default::default);
+        }
+        let group = self.binds[slot].get_or_create(
             device,
             &wgpu::BindGroupDescriptor {
                 label: Some("Mesh Feedback Draws"),
@@ -223,6 +247,187 @@ impl RenderPass for FeedbackDrawsPass {
             &culled.segments.indirect,
             &self.sliced,
         );
+        Ok(())
+    }
+}
+
+/// The offered sources' draws over this run's part of their instances: for each
+/// source's indirect buffer, the sliced copy the feedback drawer draws instead.
+/// Written while the graph records ([`ClassicFeedbackDrawsPass`]), read by the
+/// drawer after it. Clones share them.
+#[derive(Clone, Default)]
+pub struct ClassicFeedbackDraws(Arc<Mutex<Vec<(wgpu::Buffer, wgpu::Buffer)>>>);
+
+impl ClassicFeedbackDraws {
+    /// The sliced copy of the records in `indirect`.
+    pub fn sliced(&self, indirect: &wgpu::Buffer) -> Option<wgpu::Buffer> {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .find(|(source, _)| source == indirect)
+            .map(|(_, sliced)| sliced.clone())
+    }
+}
+
+/// [`ClassicFeedbackDraws`] of the frame.
+pub const CLASSIC_FEEDBACK_DRAWS: Contract<Value<ClassicFeedbackDraws>> = Contract::value(
+    "mesh_classic_feedback_draws",
+    "helio.meshes.classic_feedback_draws",
+);
+
+/// The records `list`'s segments span.
+fn records_of(list: &ClassicSourceBuffers) -> u32 {
+    DrawSegments {
+        indirect: list.indirect.clone(),
+        counts: None,
+        segments: list.segments.clone(),
+        table: list.indirect.clone(),
+    }
+    .records()
+}
+
+/// Slices the records of the offered sources' lists, all with one run's part.
+pub struct ClassicSlicer {
+    program: SliceProgram,
+    /// The sliced records, one buffer a list, grown with its segments.
+    sliced: Vec<wgpu::Buffer>,
+    out: ClassicFeedbackDraws,
+}
+
+impl ClassicSlicer {
+    pub fn new(device: &wgpu::Device) -> Self {
+        Self {
+            program: SliceProgram::new(device),
+            sliced: Vec::new(),
+            out: ClassicFeedbackDraws::default(),
+        }
+    }
+
+    /// The copies of the last [`Self::record`].
+    pub fn draws(&self) -> ClassicFeedbackDraws {
+        self.out.clone()
+    }
+
+    /// Records the copy of every list's draws over `slice`'s part.
+    pub fn record(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pass: &mut helio_core::ComputeCmds<'_>,
+        lists: &[ClassicSourceBuffers],
+        slice: helio_mats::feedback::FeedbackSlice,
+    ) {
+        let records: Vec<u32> = lists.iter().map(records_of).collect();
+        // One write of the parameters serves every list: the shader also stops
+        // at the end of the list's own buffers.
+        self.program
+            .write(queue, records.iter().copied().max().unwrap_or(0), slice);
+        let mut pairs = Vec::with_capacity(lists.len());
+        for (slot, (list, &records)) in lists.iter().zip(&records).enumerate() {
+            if records == 0 {
+                continue;
+            }
+            while self.sliced.len() <= slot {
+                self.sliced.push(sliced_buffer(device, 1));
+            }
+            if DRAW_BYTES * u64::from(records) > self.sliced[slot].size() {
+                self.sliced[slot] = sliced_buffer(device, records);
+            }
+            self.program.record_slot(
+                device,
+                pass,
+                slot,
+                records,
+                &list.indirect,
+                &self.sliced[slot],
+            );
+            pairs.push((list.indirect.clone(), self.sliced[slot].clone()));
+        }
+        *self.out.0.lock().unwrap_or_else(|p| p.into_inner()) = pairs;
+    }
+}
+
+/// [`ClassicFeedbackDrawsPass`]'s ports.
+#[derive(Clone, Copy)]
+pub struct ClassicFeedbackDrawsPorts {
+    table: Opt<Value<helio_mats::table::MaterialTable>>,
+    out: Port<Value<ClassicFeedbackDraws>>,
+}
+
+impl Ports for ClassicFeedbackDrawsPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            table: io.maybe("material_textures", helio_mats::MATERIAL_TABLE),
+            out: io.publish("mesh_classic_feedback_draws", CLASSIC_FEEDBACK_DRAWS),
+        }
+    }
+}
+
+/// Writes [`CLASSIC_FEEDBACK_DRAWS`]: compute before the offered instances'
+/// feedback pass, and a member only while an offered source is live.
+pub struct ClassicFeedbackDrawsPass {
+    decls: Vec<PortDecl>,
+    ports: ClassicFeedbackDrawsPorts,
+    sources: ClassicSources,
+    slicer: ClassicSlicer,
+}
+
+impl ClassicFeedbackDrawsPass {
+    pub fn new(device: &wgpu::Device, sources: ClassicSources) -> Self {
+        let (decls, ports) = ClassicFeedbackDrawsPorts::declared(Vec::new());
+        Self {
+            decls,
+            ports,
+            sources,
+            slicer: ClassicSlicer::new(device),
+        }
+    }
+}
+
+impl RenderPass for ClassicFeedbackDrawsPass {
+    fn name(&self) -> &'static str {
+        "GBufferClassicFeedbackDraws"
+    }
+
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
+    }
+
+    fn is_member(&mut self, _scene: &mut helio_core::SceneContent<'_>) -> bool {
+        self.sources.any_live()
+    }
+
+    fn publish(&self, ports: &mut PassIo<'_>) {
+        ports.publish(self.ports.out, self.slicer.draws());
+    }
+
+    fn prepare(&mut self, _ctx: &PrepareContext) -> HelioResult<()> {
+        Ok(())
+    }
+
+    fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
+        let table = ctx.try_value(self.ports.table);
+        if helio_mats::feedback::skips(None, table.as_deref()) {
+            return Ok(());
+        }
+        let slice = table.map(|table| table.feedback_slice).unwrap_or_default();
+        let lists: Vec<ClassicSourceBuffers> = self
+            .sources
+            .sources()
+            .iter()
+            .filter_map(|source| source.buffers())
+            .collect();
+        if lists.is_empty() {
+            return Ok(());
+        }
+        let mut cmds = ctx.graphics_cmds();
+        let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("Mesh Classic Feedback Draws"),
+            timestamp_writes: None,
+        });
+        self.slicer
+            .record(ctx.device, ctx.queue, &mut pass, &lists, slice);
         Ok(())
     }
 }

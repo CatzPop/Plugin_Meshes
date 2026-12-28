@@ -31,8 +31,8 @@ use crate::authored_lod::{AuthoredLodKeys, AuthoredLodSelection};
 use crate::impostor_host::ImpostorHost;
 use crate::instanced_mesh_host::InstancedMeshHost;
 use crate::owned_geometry_host::OwnedGeometryHost;
-use crate::vg_settings::{VirtualGeometryMode, VirtualGeometrySettings};
 use crate::plant_objects_host::PlantObjectsHost;
+use crate::vg_settings::{VirtualGeometryMode, VirtualGeometrySettings};
 use crate::virtual_geometry_host::VirtualGeometryHost;
 
 /// The project's impostor settings.
@@ -86,6 +86,8 @@ pub struct MeshesHostPart {
     /// The share of the display's resolution the renderer's frames have, as it was last seen:
     /// what the Clade sizes are converted by.
     render_scale: f32,
+    /// Where the camera was at the last published frame (world space).
+    eye: glam::DVec3,
     /// What the Problems panel says about the settings.
     findings: crate::settings_findings::SettingsFindings,
     /// Virtual geometry's loaded detail beside its limit.
@@ -102,6 +104,16 @@ pub struct MeshesHostPart {
     /// Microseconds the last frame's impostor sync and virtual-geometry sync
     /// took, reported with the frame's statistics.
     sync_micros: [u64; 2],
+    /// A frame between [`RenderHostPart::publish_frame`] and
+    /// [`RenderHostPart::finish_publishing`].
+    publishing: Option<Publishing>,
+}
+
+/// What `publish_frame` recorded so far (skinning, bottom levels), and what
+/// the ray-traced scene took of it.
+struct Publishing {
+    encoder: wgpu::CommandEncoder,
+    ray_time: std::time::Duration,
 }
 
 enum RayScene {
@@ -123,6 +135,7 @@ impl MeshesHostPart {
             plants: Default::default(),
             settings_override: None,
             render_scale: 1.0,
+            eye: glam::DVec3::ZERO,
             findings: Default::default(),
             detail: Default::default(),
             lod_findings: Default::default(),
@@ -130,6 +143,7 @@ impl MeshesHostPart {
             expected_geometry: Default::default(),
             skin_cache: None,
             sync_micros: [0; 2],
+            publishing: None,
         }
     }
 
@@ -194,6 +208,16 @@ pub fn virtual_geometry_runtime(
         .map(|part| part.virtual_geometry_runtime())
 }
 
+/// How many of `renderer`'s mesh objects draw as composed plants (`clade.mesh_objects`). Tests
+/// and tools.
+pub fn mesh_plants_named(
+    renderer: &engine_backend::subsystems::render::helio_renderer::HelioRenderer,
+) -> usize {
+    renderer
+        .host_part::<MeshesHostPart>()
+        .map_or(0, |part| part.plants.table().named())
+}
+
 /// `renderer`'s impostor atlases, once it is built.
 pub fn impostor_runtime(
     renderer: &engine_backend::subsystems::render::helio_renderer::HelioRenderer,
@@ -243,8 +267,11 @@ impl RenderHostPart for MeshesHostPart {
     fn configure(&mut self, config: helio::RendererConfig) -> helio::RendererConfig {
         self.render_scale = config.render_scale;
         let config = helio_pass_vg::with_virtual_geometry(config, self.virtual_geometry.runtime());
-        let mut config =
-            helio_pass_impostor::with_impostors(config, self.impostors.runtime(), impostor_settings());
+        let mut config = helio_pass_impostor::with_impostors(
+            config,
+            self.impostors.runtime(),
+            impostor_settings(),
+        );
         config.features.insert(transparency_settings());
         config.features.insert(self.owned_geometry.link());
         config.features.insert(self.instanced.link());
@@ -378,15 +405,27 @@ impl RenderHostPart for MeshesHostPart {
         };
         {
             profiling::profile_scope!("owned_geometry.sync");
-            self.owned_geometry.sync(scene, &mirror, self.virtual_geometry.runtime(), clade);
+            self.owned_geometry
+                .sync(scene, &mirror, self.virtual_geometry.runtime(), clade);
         }
         {
             profiling::profile_scope!("plant_objects.sync");
-            self.plants.sync(scene, clade.enabled && clade.mesh_objects);
+            // Half of what one cluster bin of the run holds, as for stored plants: the rest is
+            // left for detail, so the cut can always come back under it.
+            let capacity =
+                helio_pass_vg::run_cluster_capacity(&self.virtual_geometry.runtime().settings());
+            self.plants.sync(
+                scene,
+                clade.enabled && clade.mesh_objects,
+                &self.owned_geometry,
+                capacity / 2,
+                self.eye,
+            );
         }
         {
             profiling::profile_scope!("instanced_meshes.sync");
-            self.instanced.sync(scene, &self.owned_geometry, self.virtual_geometry.runtime());
+            self.instanced
+                .sync(scene, &self.owned_geometry, self.virtual_geometry.runtime());
         }
         if let RayScene::Ready(rays) = &mut self.ray_scene {
             profiling::profile_scope!("ray_scene.stream");
@@ -418,6 +457,9 @@ impl RenderHostPart for MeshesHostPart {
         camera: Option<&helio::Camera>,
     ) {
         self.render_scale = renderer.render_scale();
+        if let Some(camera) = camera {
+            self.eye = camera.eye;
+        }
         if self.instanced.takes_rebuild() | self.plants.takes_rebuild() {
             renderer.request_graph_rebuild();
         }
@@ -464,26 +506,7 @@ impl RenderHostPart for MeshesHostPart {
             profiling::profile_scope!("skin_cache.update");
             skins.update(&scene.world, view.as_ref(), &queue, &mut encoder)
         };
-        let stats = renderer.frame_stats().clone();
-        skins.report(&stats);
-        self.impostors.report(&stats);
-        self.instanced.report(&stats);
-        #[cfg(feature = "prepare")]
-        self.loading.follow(self.virtual_geometry.loading_meshes(), std::time::Instant::now());
-        self.detail.update(self.virtual_geometry.runtime(), &device, &stats);
-        let geometry = self.virtual_geometry.geometry_bytes();
-        stats.add_named(helio_mesh_api::stats::VG_FALLBACK_BYTES, geometry.fallback);
-        stats.add_named(helio_mesh_api::stats::VG_CLASSIC_BYTES, geometry.classic);
-        let copies = self.virtual_geometry.copy_memory();
-        stats.add_named(helio_mesh_api::stats::VG_COPIES_FLOOR_BYTES, copies.floor);
-        stats.add_named(helio_mesh_api::stats::VG_COPIES_EXTRA_BYTES, copies.extra);
-        stats.add_named(helio_mesh_api::stats::VG_COPIES_LIMIT_BYTES, copies.limit);
-        stats.add_named(helio_mesh_api::stats::VG_COPIES_COARSER, u64::from(copies.coarser));
-        stats.add_named(helio_mesh_api::stats::CPU_IMPOSTORS_SYNC_US, self.sync_micros[0]);
-        stats.add_named(
-            helio_mesh_api::stats::CPU_VIRTUAL_GEOMETRY_SYNC_US,
-            self.sync_micros[1],
-        );
+        let mut ray_time = std::time::Duration::ZERO;
         if let RayScene::Ready(rays) = &mut self.ray_scene {
             profiling::profile_scope!("ray_scene.prepare");
             let started = std::time::Instant::now();
@@ -497,27 +520,79 @@ impl RenderHostPart for MeshesHostPart {
                 skins,
                 &skin_frame,
                 &mut encoder,
-                &stats,
             );
+            ray_time = started.elapsed();
+        }
+        self.publishing = Some(Publishing { encoder, ray_time });
+    }
+
+    fn finish_publishing(&mut self, renderer: &mut helio::Renderer) {
+        let Some(Publishing {
+            mut encoder,
+            mut ray_time,
+        }) = self.publishing.take()
+        else {
+            return;
+        };
+        let stats = renderer.frame_stats().clone();
+        if let Some(skins) = &self.skin_cache {
+            skins.report(&stats);
+        }
+        self.impostors.report(&stats);
+        self.instanced.report(&stats);
+        #[cfg(feature = "prepare")]
+        self.loading.follow(
+            self.virtual_geometry.loading_meshes(),
+            std::time::Instant::now(),
+        );
+        self.detail
+            .update(self.virtual_geometry.runtime(), renderer.device(), &stats);
+        let geometry = self.virtual_geometry.geometry_bytes();
+        stats.add_named(helio_mesh_api::stats::VG_FALLBACK_BYTES, geometry.fallback);
+        stats.add_named(helio_mesh_api::stats::VG_CLASSIC_BYTES, geometry.classic);
+        let copies = self.virtual_geometry.copy_memory();
+        stats.add_named(helio_mesh_api::stats::VG_COPIES_FLOOR_BYTES, copies.floor);
+        stats.add_named(helio_mesh_api::stats::VG_COPIES_EXTRA_BYTES, copies.extra);
+        stats.add_named(helio_mesh_api::stats::VG_COPIES_LIMIT_BYTES, copies.limit);
+        stats.add_named(
+            helio_mesh_api::stats::VG_COPIES_COARSER,
+            u64::from(copies.coarser),
+        );
+        stats.add_named(
+            helio_mesh_api::stats::CPU_IMPOSTORS_SYNC_US,
+            self.sync_micros[0],
+        );
+        stats.add_named(
+            helio_mesh_api::stats::CPU_VIRTUAL_GEOMETRY_SYNC_US,
+            self.sync_micros[1],
+        );
+        if let RayScene::Ready(rays) = &mut self.ray_scene {
+            profiling::profile_scope!("ray_scene.record");
+            let started = std::time::Instant::now();
+            rays.record(&mut encoder, &stats);
+            ray_time += started.elapsed();
             stats.add_named(
                 helio_mesh_api::stats::CPU_RAY_SCENE_PREPARE_US,
-                started.elapsed().as_micros() as u64,
+                ray_time.as_micros() as u64,
             );
         }
-        {
-            // The acceleration structure builds are encoded here.
-            profiling::profile_scope!("meshes publish: finish");
-            renderer.submit_with_frame(encoder.finish());
-        }
+        // Finished beside the frame's recording: the acceleration structures'
+        // builds are encoded there.
+        renderer.submit_with_frame(encoder);
         if let RayScene::Ready(rays) = &self.ray_scene {
             if let Some(scene_rays) = rays.scene_rays() {
                 renderer
                     .set_scene_payload(&helio_frame_api::rays::SCENE_RAYS, Arc::new(scene_rays));
                 renderer.set_scene_payload(&helio_mesh_api::RAY_PROGRAMS, rays.programs());
-                renderer
-                    .set_scene_payload(&helio_mesh_api::RAY_GROUND_ROWS, Arc::new(rays.ground_rows()));
+                renderer.set_scene_payload(
+                    &helio_mesh_api::RAY_GROUND_ROWS,
+                    Arc::new(rays.ground_rows()),
+                );
                 // In display pixels: never fewer than the rendered ones a ray's footprint counts in.
-                renderer.set_scene_payload(&helio_mesh_api::RAY_DRAWN_ERROR, Arc::new(self.virtual_geometry.runtime().drawn_tau_px()));
+                renderer.set_scene_payload(
+                    &helio_mesh_api::RAY_DRAWN_ERROR,
+                    Arc::new(self.virtual_geometry.runtime().drawn_tau_px()),
+                );
             }
             match rays.emitters() {
                 Some(emitters) => {
@@ -590,14 +665,31 @@ mod tests {
         );
         assert_eq!((runtime.page_budget_mb, runtime.page_uploads), (777, 33));
         assert_eq!(runtime.coarsest_tau_px, Some(9.0));
-        let off = VirtualGeometrySettings { coarser_when_full: false, ..settings };
-        assert_eq!(virtual_geometry_runtime_settings(off, false).coarsest_tau_px, None);
+        let off = VirtualGeometrySettings {
+            coarser_when_full: false,
+            ..settings
+        };
+        assert_eq!(
+            virtual_geometry_runtime_settings(off, false).coarsest_tau_px,
+            None
+        );
         assert_eq!(runtime.max_visible_clusters, 123_456);
         assert!(!runtime.two_phase_occlusion);
         assert!(!runtime.fit_surface_bins);
-        assert_eq!((runtime.crowded_error, runtime.sw_edge_px, runtime.sw_edge_masked_px), (0.5, 7.0, 9.0));
+        assert_eq!(
+            (
+                runtime.crowded_error,
+                runtime.sw_edge_px,
+                runtime.sw_edge_masked_px
+            ),
+            (0.5, 7.0, 9.0)
+        );
         assert_eq!(runtime.ask_in_view, Some(0.25));
-        assert_eq!(virtual_geometry_runtime_settings(VirtualGeometrySettings::default(), false).ask_in_view, None);
+        assert_eq!(
+            virtual_geometry_runtime_settings(VirtualGeometrySettings::default(), false)
+                .ask_in_view,
+            None
+        );
     }
 
     /// Clade has its own switch (the user's decision, 2026-12-10): with the project's mode off and
@@ -606,21 +698,31 @@ mod tests {
     /// Clade off and the mode off nothing runs; with the mode on, Clade changes nothing.
     #[test]
     fn clade_runs_the_machinery_with_the_mode_off_and_leaves_the_meshes_classic() {
-        let off = VirtualGeometrySettings { mode: VirtualGeometryMode::Off, ..VirtualGeometrySettings::default() };
+        let off = VirtualGeometrySettings {
+            mode: VirtualGeometryMode::Off,
+            ..VirtualGeometrySettings::default()
+        };
         let clade_only = virtual_geometry_runtime_settings(off, true);
         assert_eq!(clade_only.mode, helio_vg_format::VgMode::Auto);
         assert!(!clade_only.meshes);
         let nothing = virtual_geometry_runtime_settings(off, false);
         assert_eq!(nothing.mode, helio_vg_format::VgMode::Off);
         assert!(!nothing.meshes);
-        let on = VirtualGeometrySettings { mode: VirtualGeometryMode::Auto, ..VirtualGeometrySettings::default() };
+        let on = VirtualGeometrySettings {
+            mode: VirtualGeometryMode::Auto,
+            ..VirtualGeometrySettings::default()
+        };
         for clade in [false, true] {
             let both = virtual_geometry_runtime_settings(on, clade);
             assert_eq!(both.mode, helio_vg_format::VgMode::Auto);
             assert!(both.meshes);
         }
         let runtime = helio_vg_stream::VgRuntime::new(clade_only);
-        assert_eq!(runtime.renderer_decision(), Some(false), "ordinary meshes keep their classic geometry");
+        assert_eq!(
+            runtime.renderer_decision(),
+            Some(false),
+            "ordinary meshes keep their classic geometry"
+        );
     }
 
     #[test]

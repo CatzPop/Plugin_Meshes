@@ -428,10 +428,10 @@ impl RenderPass for VgShadePass {
     }
 
     /// The views are the pipeline's, registered once by the frame's own run;
-    /// a later run (`VgRun::chained`) draws them too through
-    /// [`Self::set_debug_mode`].
+    /// the runs over a registry (`VgRun::registry`: portal chains, instance
+    /// sets) draw them too through [`Self::set_debug_mode`].
     fn debug_views(&self) -> &'static [DebugViewDescriptor] {
-        if self.run.chained() {
+        if self.run.registry() {
             return &[];
         }
         &VIEWS

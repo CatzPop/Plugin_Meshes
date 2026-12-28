@@ -687,7 +687,7 @@ fn cull_settings(runtime: &VgRuntime) -> VgCullDynamic {
 /// virtual geometry is off. The cull grows a bin to a quarter of `max_visible_clusters` rounded up to a
 /// power of two, and never past [`helio_pass_vg_cull::MAX_BIN_CAPACITY`]: this leaves the rounding out,
 /// so it is never more than the cull allows.
-fn run_cluster_capacity(settings: &helio_vg_stream::VgRuntimeSettings) -> u32 {
+pub fn run_cluster_capacity(settings: &helio_vg_stream::VgRuntimeSettings) -> u32 {
     if settings.mode == VgMode::Off {
         return 0;
     }

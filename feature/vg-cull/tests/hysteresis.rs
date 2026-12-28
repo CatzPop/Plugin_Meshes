@@ -4,7 +4,9 @@
 
 mod common;
 use bytemuck::Zeroable;
-use helio_pass_vg_cull::reference::{cut_draws_held_by, cut_fade, instance_project, RefInstance, RefView};
+use helio_pass_vg_cull::reference::{
+    cut_draws_held_by, cut_fade, instance_project, RefInstance, RefView,
+};
 use helio_pass_vg_cull::{FADE_ONE, INF_ERROR, TAU_HYST};
 use helio_vg_format::{GpuCluster, GpuVgInstance};
 
@@ -96,7 +98,12 @@ fn level_fade_intervals_partition_every_leaf_to_root_path() {
     let inst = RefInstance::translated_scaled(
         [0.0; 3],
         1.0,
-        GpuVgInstance { asset_slot: 0, flags: 0, lod_error_scale: 1.0, object_row: 0 },
+        GpuVgInstance {
+            asset_slot: 0,
+            flags: 0,
+            lod_error_scale: 1.0,
+            object_row: 0,
+        },
     );
     let mut faded = 0;
     for tau in [0.5f32, 2.0, 6.0, 20.0, 100.0] {
@@ -113,7 +120,8 @@ fn level_fade_intervals_partition_every_leaf_to_root_path() {
                     covered = hi;
                     faded += usize::from((lo, hi) != (0, FADE_ONE));
                 }
-                let Some(next) = dag.consumer_group[at].and_then(|g| dag.produced_by[g as usize].first())
+                let Some(next) =
+                    dag.consumer_group[at].and_then(|g| dag.produced_by[g as usize].first())
                 else {
                     break;
                 };

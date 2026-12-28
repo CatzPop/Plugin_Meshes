@@ -23,17 +23,17 @@ use helio_core::PortReads;
 use helio_core::{BlasGeometry, BlasManager, BlasSegment, TlasInstanceInput, TlasManager};
 use helio_frame_api::rays::stream::SurfaceDetail;
 use helio_frame_api::rays::stream::{
-    self, space_of_slot, way_through, RayClass, SceneHit, SceneRay, SceneSurface, Stream,
-    StreamBuffers, TracerId, MASK_ALL, MASK_MOVABLE, MASK_STATIC, SPACE_ANY,
+    self, MASK_ALL, MASK_MOVABLE, MASK_STATIC, RayClass, SPACE_ANY, SceneHit, SceneRay,
+    SceneSurface, Stream, StreamBuffers, TracerId, space_of_slot, way_through,
 };
 use helio_mats::{MaterialProgram, MaterialPrograms};
 use helio_mesh_api::{
-    RayInstance, RayTransform, RAY_INSTANCE_MASKED, RAY_INSTANCE_PROXY, RAY_INSTANCE_TWO_SIDED,
-    RAY_SPACE_GROUP,
+    RAY_INSTANCE_MASKED, RAY_INSTANCE_PROXY, RAY_INSTANCE_TWO_SIDED, RAY_SPACE_GROUP, RayInstance,
+    RayTransform,
 };
 use helio_pass_mesh_rays::surfaces::MeshHitScene;
 use helio_pass_mesh_rays::{
-    payload, HitPrograms, MeshHitSurfaces, MeshRayScene, MeshRayTracer, StreamBindings,
+    HitPrograms, MeshHitSurfaces, MeshRayScene, MeshRayTracer, StreamBindings, payload,
 };
 use wgpu::util::DeviceExt;
 
@@ -1101,12 +1101,19 @@ fn nearest_hits_and_surfaces_match_the_cpu() {
 /// A stream past the widest dispatch along x (65,535 workgroups: 4,194,240
 /// rays) is answered whole: its header wraps into y, and the meshes' trace,
 /// hit binning and surface kernels read each row by `ray_stream_row`. Three
-/// rows of y, the last partly filled; every ray meets the quad.
+/// rows of y, the last partly filled; every ray meets the quad. A device that
+/// binds too little for that many rows gets what it can hold: two rows of y.
 #[test]
 fn a_stream_past_the_widest_dispatch_is_answered_whole() {
     let Some(gpu) = gpu() else { return };
-    let count = 2 * stream::ROW_GROUPS * stream::GROUP + 1000;
-    assert!(count > 65_535 * stream::GROUP);
+    let row = stream::ROW_GROUPS * stream::GROUP;
+    let wanted = 2 * row + 1000;
+    assert!(wanted > 65_535 * stream::GROUP);
+    // The surfaces are a stream's widest rows.
+    let bound = gpu.device.limits().max_storage_buffer_binding_size;
+    let held = bound / std::mem::size_of::<SceneSurface>() as u64;
+    let count = u64::from(wanted).min(held) as u32;
+    assert!(count > row, "the rows wrap into y");
     let quads = [Quad::default()];
     let rows = [material(0.5, 0.0)];
     let scene = scene(gpu, &quads);
@@ -1370,11 +1377,7 @@ fn cut_outs_stop_rays_only_where_their_alpha_passes() {
         gpu,
         64,
         |x, y| {
-            if (x / 8 + y / 8) % 2 == 0 {
-                255
-            } else {
-                0
-            }
+            if (x / 8 + y / 8) % 2 == 0 { 255 } else { 0 }
         },
     );
     let quads = [cut_out(20.0), floor];
@@ -2767,7 +2770,9 @@ fn hit_surface_cost() {
         origins: buffers.origins.as_ref(),
     };
     let programs_shared = Arc::new(HitPrograms::new(&gpu.device, &gpu.queue, None));
-    println!("| Programs present | Bins | Count | Prefix | Scatter | Binning | Shading, Diffuse | Shading, Full |");
+    println!(
+        "| Programs present | Bins | Count | Prefix | Scatter | Binning | Shading, Diffuse | Shading, Full |"
+    );
     println!("|---|---|---|---|---|---|---|---|");
     // (what, programs present, program of quad k, programs present that
     // no quad uses).
@@ -3042,7 +3047,11 @@ fn hit_surface_cost() {
                     sorted[sorted.len() / 2],
                     sorted[sorted.len() - 1],
                     per_bin.iter().sum::<f64>(),
-                    per_bin.iter().take(8).map(|u| (u * 10.0).round() / 10.0).collect::<Vec<_>>()
+                    per_bin
+                        .iter()
+                        .take(8)
+                        .map(|u| (u * 10.0).round() / 10.0)
+                        .collect::<Vec<_>>()
                 );
             }
             let stages = [stage(0), stage(1), stage(2), stage(3)];
@@ -3328,9 +3337,10 @@ fn without_ground_rows_every_query_misses() {
         .map(|i| down_from(Vec3::new(i as f32 * 0.2 - 7.0, 3.0, 1.0), 10.0))
         .collect();
     let hits = answer_ground(gpu, &scene, &queries);
-    assert!(hits
-        .iter()
-        .all(|h| *h == helio_foliage_api::GpuGroundHit::MISS));
+    assert!(
+        hits.iter()
+            .all(|h| *h == helio_foliage_api::GpuGroundHit::MISS)
+    );
 }
 
 // ── In a graph ──────────────────────────────────────────────────────────────
@@ -3339,7 +3349,7 @@ mod graph {
     use super::*;
     use helio_core::graph::ports::{Contract, Io, Port, PortDecl, Ports, Texture, Value};
     use helio_core::{PassContext, PassIo, PrepareContext, RenderPass, Result as HelioResult};
-    use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
+    use helio_feature_api::{Feature, FeatureRegistrar, pass_node};
     use helio_frame_api::{FrameNode, Slot};
     use helio_mats::host_rows::MaterialComponent;
     use helio_mesh_host::ray_tracing::SceneDbRayTracing;
@@ -3949,12 +3959,25 @@ mod graph {
         material
     }
 
-    /// Moves every vertex of `mesh` along x by `dx` (an edit in place).
-    fn edit_mesh(world: &mut pulsar_scenedb::World, mesh: pulsar_scenedb::Entity, dx: f32) {
-        let mut mesh = world.get_mut::<MeshComponent>(mesh).unwrap();
-        for vertex in &mut mesh.vertices {
+    /// Moves every vertex of `mesh` along x by `dx`. An edited mesh stands
+    /// elsewhere in the pools, so `object`, which draws it, is pointed there.
+    fn edit_mesh(
+        gpu: &Gpu,
+        world: &mut pulsar_scenedb::World,
+        mesh: pulsar_scenedb::Entity,
+        object: pulsar_scenedb::Entity,
+        dx: f32,
+    ) {
+        for vertex in &mut world.get_mut::<MeshComponent>(mesh).unwrap().vertices {
             vertex.position[0] += dx;
         }
+        world.flush_gpu_mirror(&gpu.queue);
+        let store = world.gpu_mirror().cloned().unwrap();
+        let vertices = MeshComponent::vertices_gpu_handle(store.store(), mesh.index()).unwrap();
+        let indices = MeshComponent::indices_gpu_handle(store.store(), mesh.index()).unwrap();
+        let mut row = world.get_mut::<StaticObjectComponent>(object).unwrap();
+        row.first_index = indices.offset;
+        row.vertex_offset = vertices.offset as i32;
     }
 
     /// What `projection` (prepared for `world` first) lets through along
@@ -4077,7 +4100,7 @@ mod graph {
             lets(through(&mut projection, world).unwrap(), 0.0),
             "opaque again"
         );
-        edit_mesh(world, mesh, 20.0);
+        edit_mesh(gpu, world, mesh, object, 20.0);
         assert!(
             lets(through(&mut projection, world).unwrap(), 1.0),
             "the mesh edited past the ray"
@@ -4110,7 +4133,7 @@ mod graph {
     }
 
     /// A mesh whose `Movability` says it does not deform keeps its BLAS when
-    /// its vertices change (the promise is not checked: no hash of its
+    /// its vertices are written in place (the promise is not checked: no hash of its
     /// vertices is taken), and marked `Dynamic` it is rebuilt from them.
     #[test]
     fn a_mesh_that_does_not_deform_keeps_its_blas_until_marked_dynamic() {
@@ -4121,7 +4144,7 @@ mod graph {
         let world = &mut scene.world;
         let mut projection = SceneDbRayTracing::new(gpu.device.clone(), queue.clone());
         let material = white(world);
-        let (mesh, _) = spawn_sheet(world, 5.0, material);
+        let (mesh, object) = spawn_sheet(world, 5.0, material);
         world.insert(mesh, Movability::Static);
         let through = |p: &mut SceneDbRayTracing, w: &mut pulsar_scenedb::World| {
             through_projection(gpu, p, w).unwrap()
@@ -4131,18 +4154,39 @@ mod graph {
             "the static sheet"
         );
         let builds = projection.blas_counters().builds;
-        edit_mesh(world, mesh, 20.0);
-        assert!(
-            lets(through(&mut projection, world), 0.0),
-            "a static mesh traces the BLAS it built"
-        );
-        assert_eq!(projection.blas_counters().builds, builds, "no rebuild");
-        world.insert(mesh, Movability::Dynamic);
+        // An edit through the World moves the mesh's range: built again.
+        edit_mesh(gpu, world, mesh, object, 20.0);
         assert!(
             lets(through(&mut projection, world), 1.0),
+            "a static mesh whose range moved is rebuilt"
+        );
+        let moved = projection.blas_counters().builds;
+        assert_eq!(moved, builds + 1);
+        // Written where it stands, back in the ray's way: not read again, even
+        // by a rescan (which the insert makes).
+        let mut vertices = world.get::<MeshComponent>(mesh).unwrap().vertices.clone();
+        for vertex in &mut vertices {
+            vertex.position[0] -= 20.0;
+        }
+        let store = world.gpu_mirror().cloned().unwrap();
+        let range = MeshComponent::vertices_gpu_handle(store.store(), mesh.index()).unwrap();
+        store
+            .store()
+            .var_len_pool::<helio_mesh_api::PackedVertex>(helio_mesh_api::MESH_VERTICES.key())
+            .unwrap()
+            .write_at_offset(&gpu.queue, range.offset, &vertices);
+        world.insert(mesh, Movability::Static);
+        assert!(
+            lets(through(&mut projection, world), 1.0),
+            "a static mesh traces the BLAS it built"
+        );
+        assert_eq!(projection.blas_counters().builds, moved, "no rebuild");
+        world.insert(mesh, Movability::Dynamic);
+        assert!(
+            lets(through(&mut projection, world), 0.0),
             "a dynamic mesh is rebuilt from its vertices"
         );
-        assert!(projection.blas_counters().builds > builds);
+        assert!(projection.blas_counters().builds > moved);
     }
 
     // ── One surface, two encodings ─────────────────────────────────────────
@@ -4210,7 +4254,7 @@ mod graph {
 
     impl Ports for AtPixelsIo {
         fn declare(io: &mut Io) -> Self {
-            use helio_frame_api::gbuffer::{GBufferReads, EXTRA, SSS};
+            use helio_frame_api::gbuffer::{EXTRA, GBufferReads, SSS};
             Self {
                 material: GBufferReads::declare(io),
                 sss: io.read(SSS.name, SSS),
@@ -4959,7 +5003,6 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
             fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
                 let mut cmds = ctx.graphics_cmds();
-                self.probed.lights.clear(&mut cmds);
                 self.probed.rays.clear(&mut cmds);
                 self.probed.pdfs.clear(&mut cmds);
                 Ok(())
@@ -5419,11 +5462,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             let mut scene = scene_db(&device, &queue);
             // Bright where u < 1/2, dark past it.
             let texture = register_texture(&scene.world, &device, &queue, 64, |x, _| {
-                if x < 32 {
-                    [255; 4]
-                } else {
-                    [16, 16, 16, 255]
-                }
+                if x < 32 { [255; 4] } else { [16, 16, 16, 255] }
             });
             let (centre, normal, u_axis, side) = (Vec3::new(0.0, 2.0, 0.0), -Vec3::Y, Vec3::X, 1.0);
             spawn_square(
@@ -5625,10 +5664,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                     "{what}: {e} against {reference} (se {se})"
                 );
                 let light = samples.iter().find(|s| s.found()).expect("a sample").light;
-                assert!(samples
-                    .iter()
-                    .filter(|s| s.found())
-                    .all(|s| s.light == light));
+                assert!(
+                    samples
+                        .iter()
+                        .filter(|s| s.found())
+                        .all(|s| s.light == light)
+                );
                 light
             };
             let culled = sample_at(

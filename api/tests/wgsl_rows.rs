@@ -135,7 +135,10 @@ fn the_ray_surface_rows_match_the_rust() {
     assert_eq!(constant(&m, "RAY_INSTANCE_CARD"), RAY_INSTANCE_CARD);
     assert_eq!(constant(&m, "RAY_CARD_MASK"), u32::from(RAY_CARD_MASK));
     assert_eq!(constant(&m, "CARD_VIEWS") as usize, CARD_VIEWS);
-    assert_eq!(constant(&m, "CARD_HEADER_WORDS") as usize, CARD_HEADER_WORDS);
+    assert_eq!(
+        constant(&m, "CARD_HEADER_WORDS") as usize,
+        CARD_HEADER_WORDS
+    );
     assert_eq!(constant(&m, "CARD_TEXEL_WORDS") as usize, CARD_TEXEL_WORDS);
     assert_eq!(
         constant(&m, "RAY_INSTANCE_TWO_SIDED"),
@@ -268,6 +271,7 @@ fn the_draw_rows_match_the_rust() {
         ("INSTANCE_FLAG_GROUND_CONFORM", INSTANCE_FLAG_GROUND_CONFORM),
         ("INSTANCE_FLAG_IMPOSTOR_ALONE", INSTANCE_FLAG_IMPOSTOR_ALONE),
         ("INSTANCE_FLAG_NO_DECALS", INSTANCE_FLAG_NO_DECALS),
+        ("INSTANCE_FLAG_PORTAL_CLASSIC", INSTANCE_FLAG_PORTAL_CLASSIC),
         ("INSTANCE_FLAG_CUT_AWAY", INSTANCE_FLAG_CUT_AWAY),
         (
             "INSTANCE_FLAG_CLASSIC_SUPPRESSED",
@@ -290,9 +294,18 @@ fn spaces_take_mask_groups() {
     use helio_frame_api::rays::stream::{MASK_MOVABLE, MASK_STATIC};
     assert_eq!(ray_instance_mask(0, false), MASK_STATIC);
     assert_eq!(ray_instance_mask(0, true), MASK_MOVABLE);
-    let groups: u8 = (0..RAY_SPACE_MASK_GROUPS).map(|g| ray_instance_mask(g, false) | ray_instance_mask(g, true)).sum();
-    assert_eq!((groups, groups & RAY_CARD_MASK), (0x3f, 0), "the cards' bit is no group's");
-    assert_eq!(RAY_CARD_MASK, helio_frame_api::rays::stream::INSTANCE_PARTIAL);
+    let groups: u8 = (0..RAY_SPACE_MASK_GROUPS)
+        .map(|g| ray_instance_mask(g, false) | ray_instance_mask(g, true))
+        .sum();
+    assert_eq!(
+        (groups, groups & RAY_CARD_MASK),
+        (0x3f, 0),
+        "the cards' bit is no group's"
+    );
+    assert_eq!(
+        RAY_CARD_MASK,
+        helio_frame_api::rays::stream::INSTANCE_PARTIAL
+    );
     let table = ray_space_groups([0, 5, 9, 5]);
     assert_eq!(table[0], RAY_SPACE_PRESENT);
     assert_eq!(table[5], 1 | RAY_SPACE_PRESENT);
@@ -450,4 +463,8 @@ fn the_traced_grid_rows_match_the_rust() {
         TRACED_DISPATCH_WORDS
     );
     assert_eq!(constant(&m, "MESH_TRACED_SLOTS"), TRACED_SLOTS);
+    assert_eq!(
+        constant(&m, "REPRESENTATION_PORTAL_CLASSIC"),
+        REPRESENTATION_PORTAL_CLASSIC
+    );
 }

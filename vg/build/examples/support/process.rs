@@ -22,6 +22,9 @@ mod sys {
         pub values: [u64; 7],
     }
 
+    // Crates of two editions include this file, and their styles indent a
+    // wrapped return type differently.
+    #[rustfmt::skip]
     #[link(name = "kernel32")]
     unsafe extern "system" {
         pub fn GetCurrentProcess() -> *mut c_void;
