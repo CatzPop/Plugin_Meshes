@@ -1641,6 +1641,17 @@ impl RenderPass for TransparentPass {
         Ok(self.pipelines.settled(wait)? && self.back_pipelines.settled(wait)?)
     }
 
+    /// A material variant or a back-face pipeline compiles off the frame.
+    fn needs_frame(&self) -> bool {
+        self.pipelines
+            .compiles()
+            .any(|compile| compile.is_pending())
+            || self
+                .back_pipelines
+                .compiles()
+                .any(|compile| compile.is_pending())
+    }
+
     fn name(&self) -> &'static str {
         match self.role {
             helio_mats::ProgramRole::Shading => "TransparentPass",

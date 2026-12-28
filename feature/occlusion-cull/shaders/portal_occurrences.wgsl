@@ -56,8 +56,10 @@ fn group_of(workgroup: vec3<u32>) -> u32 {
 
 /// Whether `inst` may show through `chain`.
 fn occurs(inst: GpuInstanceData, chain: GpuPortalChain) -> bool {
-    // Another drawer draws it (virtual geometry, through its own chains run).
-    if (inst.flags & INSTANCE_FLAG_CLASSIC_SUPPRESSED) != 0u {
+    // Another drawer draws it (virtual geometry, through its own chains run), unless that
+    // drawer only draws the main view.
+    if (inst.flags & (INSTANCE_FLAG_CLASSIC_SUPPRESSED | INSTANCE_FLAG_PORTAL_CLASSIC))
+        == INSTANCE_FLAG_CLASSIC_SUPPRESSED {
         return false;
     }
     let slot = instance_coordinate_space(inst.flags);

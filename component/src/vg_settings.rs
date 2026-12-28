@@ -464,7 +464,10 @@ mod tests {
         assert_eq!(s.tau_pixels, 1.33);
         assert_eq!(s.prefetch_factor, 2.0);
         assert_eq!(s.level_hysteresis, 0.25, "the hold the cut always had");
-        assert_eq!(s.level_fade_band, 0.0, "a level change is a step unless asked");
+        assert_eq!(
+            s.level_fade_band, 0.0,
+            "a level change is a step unless asked"
+        );
         assert_eq!(
             s.tile_density_limit,
             helio_vg_format::DEFAULT_TILE_DENSITY_LIMIT

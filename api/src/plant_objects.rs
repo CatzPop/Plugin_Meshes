@@ -4,8 +4,8 @@
 //! and the virtual-geometry feature, which expands the list into the instances
 //! of a run of its own ([`VG_PLANTS`]).
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use helio_core::graph::ports::{Buffer, Contract, Layout};
 use helio_vg_format::{VgInstanceSource, VgRun, VgRunGate, VgRunNames};

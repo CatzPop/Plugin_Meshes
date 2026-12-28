@@ -29,8 +29,18 @@ fn impostor_emissive_texel(at: vec2<f32>, lod: f32) -> vec4<f32> {
     return textureSampleLevel(impostor_colour, impostor_sampler, at, 1, lod);
 }
 
-fn impostor_normal_texel(at: vec2<f32>, lod: f32) -> vec2<f32> {
-    return textureSampleLevel(impostor_normal, impostor_sampler, at, lod).rg;
+// The normal and its spread are one texel's, never filtered: neighbouring
+// texels hold unrelated leaves, and a blend of their octahedral coordinates is
+// no blend of their directions (it turns downward normals upward).
+fn impostor_normal_texel(at: vec2<f32>, level: u32) -> vec2<f32> {
+    let size = vec2<f32>(textureDimensions(impostor_normal, level));
+    return textureLoad(impostor_normal, vec2<i32>(at * size), i32(level)).rg;
+}
+
+// `level` is the material map's own (`impostor_surface_lod`).
+fn impostor_spread_texel(at: vec2<f32>, level: u32) -> f32 {
+    let size = vec2<f32>(textureDimensions(impostor_surface, level));
+    return textureLoad(impostor_surface, vec2<i32>(at * size), i32(level)).r;
 }
 
 fn impostor_surface_texel(at: vec2<f32>, lod: f32) -> vec4<f32> {

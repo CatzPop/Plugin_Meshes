@@ -291,7 +291,8 @@ struct MeshPlant {
 
 // Takes the objects drawn as plants out of every other main-view draw (classic,
 // whole-mesh virtual geometry, impostor) and lists them for the plants' run,
-// which draws them. Shadows keep the classic geometry. Runs after cs_classify
+// which draws them. Shadows and views through portals, which that run does not
+// draw, keep the classic geometry. Runs after cs_classify
 // and cs_impostors, before cs_compact.
 @compute @workgroup_size(64)
 fn cs_plants(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -330,7 +331,8 @@ fn cs_plants(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var section = 0u; section < draws.count; section = section + 1u) {
         let object_row = draws.offset + section;
         if object_row < arrayLength(&classic_suppressed) {
-            atomicStore(&classic_suppressed[object_row], REPRESENTATION_SUPPRESSED);
+            atomicStore(&classic_suppressed[object_row],
+                REPRESENTATION_SUPPRESSED | REPRESENTATION_PORTAL_CLASSIC);
         }
     }
 }
