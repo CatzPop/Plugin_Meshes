@@ -31,8 +31,8 @@ use crate::authored_lod::{AuthoredLodKeys, AuthoredLodSelection};
 use crate::impostor_host::ImpostorHost;
 use crate::instanced_mesh_host::InstancedMeshHost;
 use crate::owned_geometry_host::OwnedGeometryHost;
-use crate::vg_settings::{VirtualGeometryMode, VirtualGeometrySettings};
 use crate::plant_objects_host::PlantObjectsHost;
+use crate::vg_settings::{VirtualGeometryMode, VirtualGeometrySettings};
 use crate::virtual_geometry_host::VirtualGeometryHost;
 
 /// The project's impostor settings.
