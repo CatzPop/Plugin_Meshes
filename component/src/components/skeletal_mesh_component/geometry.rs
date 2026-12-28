@@ -16,6 +16,7 @@ use skeletal_assets::skmesh::{MeshLod, SkeletalMeshAsset};
 use super::SkeletalMeshComponent;
 use crate::components::MeshGeometryKey;
 use crate::mesh_cache::MeshSection;
+use crate::mesh_spatial::farthest_from_surface;
 
 /// A mesh shows a finer level from its threshold on, a coarser one only this
 /// far under it, so that one at a threshold does not switch back and forth.
@@ -33,6 +34,9 @@ pub(super) struct Level {
     /// SceneDB's keyed mesh pools use this identity to make the geometry
     /// resident exactly once per source mesh while poses change separately.
     key: MeshGeometryKey,
+    /// How far the finest level's vertices are from this one's surface at most, unposed. Joints
+    /// that do not stretch move both alike.
+    error: f32,
 }
 
 /// The levels of `asset`, the finest first.
@@ -43,11 +47,27 @@ pub(super) fn levels(asset: &SkeletalMeshAsset) -> Vec<Level> {
         .bytes()
         .fold(0xcbf2_9ce4_8422_2325_u128, mix);
     let lods = asset.lods.iter().enumerate();
-    lods.map(|(i, lod)| {
-        let key = if i == 0 { id } else { mix(id, i as u8) };
-        Level::new(lod, MeshGeometryKey(key.max(1)))
-    })
-    .collect()
+    let mut levels: Vec<Level> = lods
+        .map(|(i, lod)| {
+            let key = if i == 0 { id } else { mix(id, i as u8) };
+            Level::new(lod, MeshGeometryKey(key.max(1)))
+        })
+        .collect();
+    if let Some((finest, simpler)) = levels.split_first_mut() {
+        let mut drawn = finest.indices.to_vec();
+        drawn.sort_unstable();
+        drawn.dedup();
+        let points = || {
+            let vertices = drawn
+                .iter()
+                .filter_map(|&v| finest.vertices.get(v as usize));
+            vertices.map(|v| v.position.into())
+        };
+        for level in simpler {
+            level.error = farthest_from_surface(points(), &level.vertices, &level.indices);
+        }
+    }
+    levels
 }
 
 fn mix(hash: u128, byte: u8) -> u128 {
@@ -76,6 +96,7 @@ impl Level {
             skin: skin.collect(),
             sections: sections.collect(),
             key,
+            error: 0.0,
         }
     }
 
@@ -104,6 +125,12 @@ impl SkeletalMeshComponent {
     /// The level of detail it shows, 0 the finest.
     pub fn level(&self) -> usize {
         self.level
+    }
+
+    /// How far the triangles of the level it shows may be off the mesh's finest, in the mesh's units.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn surface_error(&self) -> f32 {
+        self.levels.get(self.level).map_or(0.0, |level| level.error)
     }
 
     /// The level for a mesh that spans `span` of the view's height.
@@ -214,5 +241,33 @@ mod tests {
         a.show_level(1);
         assert_ne!(a.geometry_key, finest);
         assert_ne!(b.geometry_key, MeshGeometryKey::NONE);
+    }
+
+    /// A pyramid, the same again, and one pressed flat: the top is as far off as it was high.
+    #[test]
+    fn a_level_knows_how_far_it_is_from_the_finest() {
+        let at = |position: [f32; 3]| skeletal_assets::skmesh::SkinnedVertex {
+            position,
+            ..Default::default()
+        };
+        let square = [
+            [-1.0, 0.0, -1.0],
+            [1.0, 0.0, -1.0],
+            [1.0, 0.0, 1.0],
+            [-1.0, 0.0, 1.0],
+        ];
+        let lod = |top: f32, unused: bool| MeshLod {
+            screen_size_threshold: 1.0,
+            vertices: (square.into_iter().chain([[0.0, top, 0.0]]))
+                .chain(unused.then_some([0.0, 90.0, 0.0]))
+                .map(at)
+                .collect(),
+            indices: vec![0, 4, 1, 1, 4, 2, 2, 4, 3, 3, 4, 0],
+            sections: Vec::new(),
+        };
+        let mut asset = SkeletalMeshAsset::new(None);
+        asset.lods = vec![lod(0.5, true), lod(0.5, false), lod(0.0, false)];
+        let errors: Vec<f32> = levels(&asset).iter().map(|level| level.error).collect();
+        assert_eq!(errors, [0.0, 0.0, 0.5]);
     }
 }
