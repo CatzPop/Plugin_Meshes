@@ -1448,11 +1448,15 @@ impl VgCullCore {
             && (self.fallback.is_some() || self.budget_scale > 1.0 || !self.config.stats)
     }
 
-    /// Blocks until the pipelines of [`VgCullScope::Plant`] are built (tests and offline tools; a frame
-    /// draws with the full scope meanwhile).
-    pub fn wait_for_plant_pipeline(&mut self, device: &wgpu::Device) {
+    /// Blocks until the traversals this cull's frames ask for are built (tests and offline tools; a
+    /// frame draws the same picture with the full one meanwhile).
+    pub fn wait_for_pipelines(&mut self, device: &wgpu::Device) {
+        let plant = self.config.scope == VgCullScope::Plant;
         for poses in [false, true] {
-            let traversal = Traversal { plant: true, poses };
+            let traversal = Traversal { plant, poses };
+            if traversal.is_full() {
+                continue;
+            }
             if let Err(reason) = self.narrower(device, traversal).wait() {
                 panic!("{}: {reason}", traversal.label());
             }
