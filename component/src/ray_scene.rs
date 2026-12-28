@@ -60,7 +60,10 @@
 //!   BLAS of an earlier pose, and the parts of it that moved since shadow
 //!   each other where they should not. Their rows
 //!   (`RAY_INSTANCE_SKINNED`) point the tracer at the cache, so a hit shades
-//!   from the skinned normal. Characters that show a shared pose
+//!   from the skinned normal. One drawn as clusters is a cut of its finest
+//!   level and traced as the level it shows: its rows say so
+//!   (`RAY_INSTANCE_CUT`), so a ray does not meet the traced one from under
+//!   it. Characters that show a shared pose
 //!   (`helio_component::skinning::SharedPose`) share its BLAS too, built once
 //!   and kept while the skin cache holds the pose, so a crowd costs rays an
 //!   instance each. It is built under the same budget, as near as the nearest
@@ -1349,18 +1352,20 @@ impl WorldRayScene {
                 if complete {
                     dirty.extend(own.into_iter().flatten());
                     for entity in skeletal {
-                        // A pose alone changes only the bounds: a new mesh
-                        // (or one not traced yet) re-evaluates.
+                        // A pose alone changes only the bounds: a new mesh, one
+                        // drawn as clusters or no more, or one not traced yet
+                        // re-evaluates.
                         let geometry = world
                             .get::<SkeletalMeshComponent>(entity)
-                            .map(|mesh| mesh.geometry_key.0);
+                            .map(|mesh| (mesh.geometry_key.0, mesh.clusters().is_some()));
                         let traced = match self.entries.get(&entity).map(|e| &e.state) {
                             Some(Ok(Traced {
                                 key:
                                     BlasKey::Skinned { geometry: g, .. }
                                     | BlasKey::Posed { geometry: g, .. },
+                                rows,
                                 ..
-                            })) => Some(*g),
+                            })) => Some((*g, is_cut(rows))),
                             _ => None,
                         };
                         if geometry.is_none() || traced != geometry {
@@ -2132,6 +2137,15 @@ impl WorldRayScene {
         let (center, radius) = world_sphere(world_matrix, mesh.bounds_local);
         let geometry = mesh.geometry_key.0;
         let segments = segments_of(&sections);
+        // Drawn as clusters it is a cut of its finest level, traced as the level it shows. That
+        // one is shown where it is less than a pixel off the finest, as the cut is, so what a
+        // ray passes for a cut covers both. How far a level is off at its worst place is no
+        // `copy_error`: elsewhere a ray would pass a real shadow, of an arm on the body.
+        let cut = if mesh.clusters().is_some() {
+            helio_mesh_api::RAY_INSTANCE_CUT
+        } else {
+            0
+        };
         Ok(Traced {
             key: match skin.shared {
                 Some(pose) => BlasKey::Posed {
@@ -2150,7 +2164,7 @@ impl WorldRayScene {
                 .map(|(s, material, surface)| RayInstance {
                     first_index: indices.offset + s.first_index,
                     base_vertex: skin.mesh_vertex,
-                    flags: RAY_INSTANCE_SKINNED | surface.flags,
+                    flags: RAY_INSTANCE_SKINNED | surface.flags | cut,
                     material: row_of(*material),
                     transmission: surface.sheet.unwrap_or([0.0; 3]),
                     instance: 0,
@@ -3742,6 +3756,12 @@ fn skinned_segments<'a>(
             opaque,
         })
         .collect()
+}
+
+/// Whether what is drawn of `rows`' instance is a cut of its geometry ([`helio_mesh_api::RAY_INSTANCE_CUT`]).
+fn is_cut(rows: &[RayInstance]) -> bool {
+    rows.first()
+        .is_some_and(|row| row.flags & helio_mesh_api::RAY_INSTANCE_CUT != 0)
 }
 
 /// The BLAS segments of traced `sections` ([`BlasKey`]): first index

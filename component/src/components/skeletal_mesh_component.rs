@@ -96,8 +96,8 @@ pub struct SkeletalMeshComponent {
     /// Draw this mesh through virtual geometry: clusters of it, each as fine as the screen can
     /// show, posed on the graphics card. It draws classically until its cluster data is
     /// prepared and resident, with a blended material, and whenever the project's virtual
-    /// geometry mode is Off. Its shadow and what rays see of it follow the mesh's own levels
-    /// of detail either way.
+    /// geometry mode is Off. What rays see of it follows the mesh's own levels of detail
+    /// either way.
     #[property]
     #[serde(default)]
     pub virtual_geometry: bool,
@@ -449,6 +449,15 @@ impl SkeletalMeshComponent {
         self.levels = levels;
         self.show_level(0);
         self.bounds_local = bounding_sphere(self.vertices.iter().map(|v| v.position));
+    }
+
+    /// `asset` as if it had loaded, to be drawn as clusters.
+    #[cfg(all(test, feature = "gpu"))]
+    pub(crate) fn hold(&mut self, asset: &skeletal_assets::skmesh::SkeletalMeshAsset) {
+        self.load_mesh(geometry::levels(asset).into());
+        self.clusters = clusters::Clusters::of(asset, &Default::default(), "hero.skmesh");
+        self.loaded_mesh = Some(Arc::new(asset.clone()));
+        self.virtual_geometry = true;
     }
 
     /// Recompute [`Self::diagnostics`] from the resolved links.
