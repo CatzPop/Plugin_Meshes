@@ -90,6 +90,9 @@ play or scrub it with the animation component beside a `SkeletalMeshComponent`.
   shows the level of detail for its size on the screen
   (`skeletal_mesh_component/geometry.rs`); an import makes simpler levels for
   a skinned model that has one (`import/simpler.rs`).
+- **Where skinned meshes are** (`meshes_component::mesh_places`): read once a
+  frame from the journals of owners, parents and transforms, for the skin
+  cache and the ray-traced scene both. What did not move costs nothing.
 - **The ray-traced scene**: the engine world's (`meshes_component::ray_scene`,
   static and skinned meshes; a skinned instance with its own pose has its own deforming BLAS,
   refit from the cache under a triangle budget a frame) and the standalone
@@ -97,7 +100,10 @@ play or scrub it with the animation component beside a `SkeletalMeshComponent`.
   cull instances by distance and angle and report the acceleration
   structures' stats; the settings are `helio_pass_mesh_rays::RAY_TRACING`
   (`ray_tracing` in a project). Helio's `rendering.md`, "As built: Skinned
-  meshes, foliage and culling in the TLAS", has the design.
+  meshes, foliage and culling in the TLAS", has the design. The engine
+  world's top-level structure is recorded beside the frame
+  (`Renderer::record_with_frame`): with a crowd it is most of what publishing
+  takes.
 - **Cut-outs in the ray-traced scene**: a static mesh's leaves carry opacity
   micromaps (`meshes_component::cut_out_micromaps`), so rays skip their holes
   without a shader's test. They are made in the background from the material's

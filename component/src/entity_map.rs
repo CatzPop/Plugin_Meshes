@@ -127,16 +127,6 @@ impl<T> EntityMap<T> {
         &mut self.links[before]
     }
 
-    /// Holds nothing any more, and keeps its memory.
-    pub fn clear(&mut self) {
-        for entity in &self.keys {
-            self.heads[entity.index() as usize] = NONE;
-        }
-        self.keys.clear();
-        self.values.clear();
-        self.links.clear();
-    }
-
     pub fn retain(&mut self, mut keep: impl FnMut(&Entity, &mut T) -> bool) {
         // From the end: a removal moves only values already looked at.
         for at in (0..self.keys.len()).rev() {
@@ -199,6 +189,13 @@ impl<T> EntityMap<T> {
 
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (&Entity, &mut T)> {
         self.keys.iter().zip(&mut self.values)
+    }
+
+    pub fn par_iter_mut(&mut self) -> impl IndexedParallelIterator<Item = (&Entity, &mut T)>
+    where
+        T: Send,
+    {
+        self.keys.par_iter().zip(&mut self.values)
     }
 }
 

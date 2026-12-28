@@ -32,9 +32,9 @@
 //!   BLAS, new topology rebuilds it, and until that is recorded it is traced
 //!   as it was. A rigid mesh's BLAS is shared and never re-read.
 //! - **Incremental.** The world's change journals say what changed: a mesh,
-//!   its materials or its enabled state re-evaluates that mesh; a transform
-//!   or parent change re-places the meshes below that entity (an index of
-//!   each entity's meshes, from their ancestor chains); a material change
+//!   its materials, its parents or its enabled state re-evaluates that mesh;
+//!   one that moved is re-placed (`crate::mesh_places` says which, and where
+//!   they are, to the skin cache too); a material change
 //!   re-evaluates its users. A frame with no changes does no per-mesh work.
 //!   The TLAS rewrites only the instances that changed
 //!   (`TlasManager::build_masked`); an instance joining or leaving writes its
@@ -146,7 +146,7 @@ use helio_mesh_api::{
 };
 use helio_pass_mesh_rays::RayTracingSettings;
 use pulsar_scene_model::attachments::ComponentOwner;
-use pulsar_scene_model::{Parent, SpaceSlot, Transform, Visibility};
+use pulsar_scene_model::{SpaceSlot, Visibility};
 use pulsar_scenedb::gpu::{GpuMirrorHandle, SceneGpuStore, VarLenHandle};
 use pulsar_scenedb::{ChangeCursor, ChangeRead, ComponentChange, Entity, World};
 // A crowd looks its entities up by the ten thousand a frame, and nobody
@@ -161,6 +161,7 @@ use crate::components::{
 use crate::cut_out_micromaps::{CutOut, CutOutMesh, CutOutSection, Micromaps, SectionMicromaps};
 use crate::instanced_mesh_rays::{NearInstances, RaySets, StandinInput, Structure};
 use crate::mesh_materials::MeshMaterials;
+use crate::mesh_places::{MeshPlaces, world_sphere};
 use crate::plant_cards::PlantCards;
 use crate::plant_scene::{Baking, PlantScene, Slots};
 use crate::proxy_pool::ProxyPool;
@@ -169,8 +170,6 @@ use crate::ray_table::{RayPrograms, RayTable, runs};
 use crate::shared_blas::{SharedBlases, SharedInner, SharedKey, SharedState};
 use crate::skin_cache::{SkinCache, SkinCacheFrame, SkinnedInstance};
 
-/// Ancestors followed from a mesh's owner (as the transform hierarchy).
-const MAX_DEPTH: usize = 64;
 /// The finest level of each texture `handles` names, once each.
 fn alpha_demand(
     handles: impl Iterator<Item = u32>,
@@ -489,7 +488,8 @@ struct Traced {
 /// A mesh the projection knows: its owner's ancestor chain (owner first),
 /// and what it traces or why it does not.
 struct Entry {
-    chain: Vec<Entity>,
+    /// Its place is held ([`MeshPlaces`]).
+    placed: bool,
     state: Result<Traced, Skip>,
 }
 
@@ -498,62 +498,6 @@ struct PoseWait {
     key: BlasKey,
     /// More of it changed than the pose: it is evaluated once that is built.
     whole: bool,
-}
-
-/// The meshes below an entity: one for most (a mesh's own object), and then no
-/// allocation.
-#[derive(Default)]
-struct Below {
-    /// Every one of them, in no order.
-    meshes: smallvec::SmallVec<[Entity; 1]>,
-    /// Where each is in `meshes`, once they are more than [`Below::FEW`].
-    places: HashMap<Entity, u32>,
-}
-
-impl Below {
-    const FEW: usize = 16;
-
-    fn meshes(&self) -> &[Entity] {
-        &self.meshes
-    }
-
-    fn place(&self, entity: Entity) -> Option<usize> {
-        if self.meshes.len() > Self::FEW {
-            return self.places.get(&entity).map(|at| *at as usize);
-        }
-        self.meshes.iter().position(|mesh| *mesh == entity)
-    }
-
-    fn insert(&mut self, entity: Entity) {
-        if self.place(entity).is_some() {
-            return;
-        }
-        self.meshes.push(entity);
-        match self.meshes.len() {
-            len if len <= Self::FEW => {}
-            len if len == Self::FEW + 1 => {
-                self.places = (self.meshes.iter().copied()).zip(0..).collect();
-            }
-            len => {
-                self.places.insert(entity, len as u32 - 1);
-            }
-        }
-    }
-
-    fn remove(&mut self, entity: Entity) {
-        let Some(at) = self.place(entity) else {
-            return;
-        };
-        self.meshes.swap_remove(at);
-        if self.meshes.len() <= Self::FEW {
-            self.places = HashMap::default();
-            return;
-        }
-        self.places.remove(&entity);
-        if let Some(moved) = self.meshes.get(at) {
-            self.places.insert(*moved, at as u32);
-        }
-    }
 }
 
 /// Where a mesh that moved is now.
@@ -577,8 +521,6 @@ struct Cursors {
     owners: ChangeCursor,
     materials: ChangeCursor,
     visibility: ChangeCursor,
-    parents: ChangeCursor,
-    transforms: ChangeCursor,
     spaces: ChangeCursor,
 }
 
@@ -591,8 +533,6 @@ impl Cursors {
             owners: world.open_change_cursor::<ComponentOwner>(),
             materials: world.open_change_cursor::<MaterialInstanceComponent>(),
             visibility: world.open_change_cursor::<Visibility>(),
-            parents: world.open_change_cursor::<Parent>(),
-            transforms: world.open_change_cursor_coalesced::<Transform>(),
             spaces: world.open_change_cursor::<SpaceSlot>(),
         }
     }
@@ -642,10 +582,6 @@ pub struct WorldRayScene {
     posed_swept: u32,
     next_id: u64,
     entries: EntityMap<Entry>,
-    /// Each entity's meshes: the meshes whose chain holds it.
-    below: EntityMap<Below>,
-    /// [`Self::prepare`]'s meshes to place, empty between frames.
-    moved: EntityMap<()>,
     /// Meshes whose skip clears without a journaled change.
     waiting: HashSet<Entity>,
     /// Characters traced in the pose before until the BLAS of the shared one
@@ -794,8 +730,6 @@ impl WorldRayScene {
             posed_swept: 0,
             next_id: 0,
             entries: EntityMap::default(),
-            below: EntityMap::default(),
-            moved: EntityMap::default(),
             waiting: HashSet::default(),
             pose_waits: HashMap::default(),
             late_refits: (0, f64::INFINITY),
@@ -870,7 +804,7 @@ impl WorldRayScene {
         origin: DVec3,
         eye: DVec3,
         settings: RayTracingSettings,
-        skins: &SkinCache,
+        skins: &mut SkinCache,
         skin_frame: &SkinCacheFrame,
         encoder: &mut wgpu::CommandEncoder,
     ) {
@@ -899,10 +833,9 @@ impl WorldRayScene {
         self.skinned_vertices = Some(skins.buffer().clone());
         let waited = std::mem::take(&mut self.pending);
         let mut dirty: HashSet<Entity> = waited.keys().copied().collect();
-        let mut moved = std::mem::take(&mut self.moved);
         {
             profiling::profile_scope!("ray_scene: read changes");
-            self.read_changes(world, &mut dirty, &mut moved);
+            self.read_changes(world, skins.places(), &mut dirty);
         }
         dirty.extend(self.waiting.drain());
         let far = (settings.culling_radius * CULLING_RETEST).max(1.0);
@@ -957,9 +890,7 @@ impl WorldRayScene {
         {
             profiling::profile_scope!("ray_scene: place moved");
             // Those that wait too: what they were is traced where they are now.
-            self.place(world, moved.keys());
-            moved.clear();
-            self.moved = moved;
+            self.place(skins.places());
         }
         self.retest();
         self.drop_idle();
@@ -1019,14 +950,16 @@ impl WorldRayScene {
         self.prepared = true;
     }
 
-    /// Uploads what [`Self::prepare`] changed and records the TLAS into the
-    /// same `encoder`: a crowd's worth of work that reads no world, so whoever
-    /// waits to write to it need not wait for this. Then submit `encoder` and
-    /// publish [`Self::scene_rays`] with [`Self::programs`]. Adds the
-    /// acceleration structures' stats to `stats`.
-    pub fn record(&mut self, encoder: &mut wgpu::CommandEncoder, stats: &helio_core::FrameStats) {
+    /// Uploads what [`Self::prepare`] changed: a crowd's worth of work that
+    /// reads no world, so whoever waits to write to it need not wait for this.
+    /// Then [`Self::record`].
+    ///
+    /// Whether [`Self::scene_rays`] is what it will be once the TLAS is
+    /// recorded, so it may be published before that. Not for the first TLAS, one
+    /// that has to grow, and one after a build that failed.
+    pub fn upload(&mut self) -> bool {
         if !self.prepared {
-            return;
+            return true;
         }
         if self.table_dirty {
             profiling::profile_scope!("ray_scene: upload table");
@@ -1037,7 +970,18 @@ impl WorldRayScene {
             self.write_transforms();
         }
         self.emitters_payload = self.emitters.upload(&self.device, &self.queue);
+        self.tlas_ok && self.tlas.holds(self.instances.len())
+    }
+
+    /// Records the TLAS into the `encoder` [`Self::prepare`] was given, on any
+    /// thread. Submit it, and publish [`Self::scene_rays`] with
+    /// [`Self::programs`]. Adds the acceleration structures' stats to `stats`.
+    pub fn record(&mut self, encoder: &mut wgpu::CommandEncoder, stats: &helio_core::FrameStats) {
+        if !self.prepared {
+            return;
+        }
         profiling::profile_scope!("ray_scene: TLAS and report");
+        let published = self.tlas.shared().filter(|_| self.tlas_ok);
         // Every shared BLAS it takes was built and submitted before this records.
         let mut shared = self.shared.lock();
         let blases = LayeredBlas {
@@ -1054,6 +998,11 @@ impl WorldRayScene {
             }
             Err(error) => {
                 self.tlas_ok = false;
+                // The frame may trace it already: it finds nothing.
+                encoder.build_acceleration_structures(
+                    std::iter::empty::<&wgpu::BlasBuildEntry<'_>>(),
+                    published.as_deref(),
+                );
                 if !self.warned {
                     self.warned = true;
                     tracing::warn!(
@@ -1372,12 +1321,7 @@ impl WorldRayScene {
 
     /// The journals' changes since last frame, as meshes to re-evaluate
     /// (`dirty`) and to re-place (`moved`); everything after an overflow.
-    fn read_changes(
-        &mut self,
-        world: &World,
-        dirty: &mut HashSet<Entity>,
-        moved: &mut EntityMap<()>,
-    ) {
+    fn read_changes(&mut self, world: &World, places: &MeshPlaces, dirty: &mut HashSet<Entity>) {
         // Traced skinned meshes written without a new mesh: their pose may
         // have moved their bounds.
         let mut posed = Vec::new();
@@ -1404,12 +1348,7 @@ impl WorldRayScene {
                 let materials = read(&mut cursors.materials);
                 // A space slot assigned or taken moves the meshes below
                 // into another space.
-                let placed = [
-                    read(&mut cursors.visibility),
-                    read(&mut cursors.parents),
-                    read(&mut cursors.spaces),
-                ];
-                let transforms = read(&mut cursors.transforms);
+                let above = [read(&mut cursors.visibility), read(&mut cursors.spaces)];
                 if complete {
                     dirty.extend(own.into_iter().flatten());
                     for entity in skeletal {
@@ -1435,18 +1374,10 @@ impl WorldRayScene {
                             posed.push((entity, mesh.bounds_local));
                         }
                     }
-                    for entity in placed.into_iter().flatten() {
-                        if let Some(below) = self.below.get(&entity) {
-                            dirty.extend(below.meshes());
-                        }
+                    for entity in above.into_iter().flatten() {
+                        dirty.extend(places.below(entity));
                     }
-                    for entity in transforms {
-                        if let Some(below) = self.below.get(&entity) {
-                            for mesh in below.meshes() {
-                                moved.insert(*mesh, ());
-                            }
-                        }
-                    }
+                    dirty.extend(places.rehung());
                     if !materials.is_empty() {
                         let changed: HashSet<_> = materials.into_iter().collect();
                         for entity in &changed {
@@ -1493,7 +1424,7 @@ impl WorldRayScene {
         world: &World,
         mirror: &GpuMirrorHandle,
         store: &SceneGpuStore,
-        skins: &SkinCache,
+        skins: &mut SkinCache,
         entity: Entity,
     ) {
         let entry = self.entry(world, mirror, store, skins, entity);
@@ -1543,7 +1474,7 @@ impl WorldRayScene {
         if let Some(old) = old {
             // A set's mesh that left the nearest instances comes back often.
             let left = entry.is_none() && self.settings.stream_structures;
-            self.forget(entity, old, left);
+            self.forget(skins.places_mut(), entity, old, left);
         }
         let Some(mut entry) = entry else {
             self.emitters.remove_owner(entity_bits(entity));
@@ -1562,8 +1493,8 @@ impl WorldRayScene {
                 self.culled += 1;
             }
         }
-        for ancestor in &entry.chain {
-            self.below.or_default(*ancestor).insert(entity);
+        if entry.placed {
+            skins.places_mut().hold(world, entity);
         }
         match &entry.state {
             Err(skip) if skip.retried() => {
@@ -1796,7 +1727,7 @@ impl WorldRayScene {
         world: &World,
         mirror: &GpuMirrorHandle,
         store: &SceneGpuStore,
-        skins: &SkinCache,
+        skins: &mut SkinCache,
     ) {
         let blases = &self.blases;
         let state = |wait: &PoseWait| blases.get(&wait.key).map(|blas| blas.state);
@@ -1971,15 +1902,10 @@ impl WorldRayScene {
     }
 
     /// Drop what `entity` traced; `keep`: its BLAS no sooner than any idle one.
-    fn forget(&mut self, entity: Entity, old: Entry, keep: bool) {
+    fn forget(&mut self, places: &mut MeshPlaces, entity: Entity, old: Entry, keep: bool) {
         self.emitters.remove_owner(entity_bits(entity));
-        for ancestor in &old.chain {
-            if let Some(below) = self.below.get_mut(ancestor) {
-                below.remove(entity);
-                if below.meshes().is_empty() {
-                    self.below.remove(ancestor);
-                }
-            }
+        if old.placed {
+            places.let_go(entity);
         }
         self.waiting.remove(&entity);
         self.pose_waits.remove(&entity);
@@ -2100,7 +2026,7 @@ impl WorldRayScene {
                 traced.template = true;
             }
             return Some(Entry {
-                chain: Vec::new(),
+                placed: false,
                 state,
             });
         }
@@ -2119,8 +2045,10 @@ impl WorldRayScene {
                 *row = row.in_space(traced.space);
             }
         }
-        let chain = chain_of(world, owner);
-        Some(Entry { chain, state })
+        Some(Entry {
+            placed: true,
+            state,
+        })
     }
 
     /// Where `owner` places a mesh, if it draws: enabled, alive, shown.
@@ -2465,17 +2393,13 @@ impl WorldRayScene {
         self.cull(entity);
     }
 
-    /// Re-place the traced meshes of `moved` after a transform change above
-    /// them: each on whichever core is free (a crowd is thousands, and its
-    /// chains are read from the world), then what they share in turn.
-    fn place(&mut self, world: &World, moved: &[Entity]) {
+    /// Re-place the traced meshes that moved: each on whichever core is free
+    /// (a crowd is thousands), then what they share in turn.
+    fn place(&mut self, places: &MeshPlaces) {
         let (settings, eye, origin) = (&self.settings, self.eye, self.origin);
         let place = |entity: &Entity, entry: &mut Entry| {
             let traced = entry.state.as_mut().ok()?;
-            let matrix = pulsar_scene_model::hierarchy_transform::world_matrix_of(
-                world,
-                *entry.chain.first()?,
-            )?;
+            let matrix = places.matrix(entity)?;
             traced.world = matrix;
             (traced.center, traced.radius) = world_sphere(matrix, traced.bounds_local);
             let changes_sides = leaves_out(settings, eye, traced) != traced.culled
@@ -2491,7 +2415,9 @@ impl WorldRayScene {
                 changes_sides,
             })
         };
-        let placed = self.entries.par_each(moved, PLACED_TOGETHER, place);
+        let placed = self
+            .entries
+            .par_each(places.moved(), PLACED_TOGETHER, place);
         for placed in placed.into_iter().flatten().flatten() {
             if let Some(slot) = placed.slot {
                 self.instances[slot].transform = placed.transform;
@@ -3746,34 +3672,6 @@ impl Drop for WorldRayScene {
     }
 }
 
-/// `owner` and its ancestors.
-fn chain_of(world: &World, owner: Entity) -> Vec<Entity> {
-    let mut chain = vec![owner];
-    let mut at = world.get::<Parent>(owner).map(|parent| parent.0);
-    while let Some(parent) = at {
-        if chain.len() > MAX_DEPTH || chain.contains(&parent) {
-            break;
-        }
-        chain.push(parent);
-        at = world.get::<Parent>(parent).map(|p| p.0);
-    }
-    chain
-}
-
-/// A mesh's world bounding sphere: its local sphere (`[x, y, z, r]`) through
-/// `matrix`, the radius by the largest axis scale.
-fn world_sphere(matrix: DMat4, local: [f32; 4]) -> (DVec3, f64) {
-    let [x, y, z, r] = local.map(f64::from);
-    let center = matrix.transform_point3(DVec3::new(x, y, z));
-    let scale = matrix
-        .x_axis
-        .truncate()
-        .length()
-        .max(matrix.y_axis.truncate().length())
-        .max(matrix.z_axis.truncate().length());
-    (center, r.max(0.0) * scale)
-}
-
 /// Whether the culling leaves out `traced` for an eye at `eye`; one it traces
 /// it keeps a little longer.
 fn leaves_out(settings: &RayTracingSettings, eye: DVec3, traced: &Traced) -> bool {
@@ -3927,21 +3825,6 @@ mod tests {
             t,
             [2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 5.0, 0.0, 0.0, 2.0, -3.0]
         );
-    }
-
-    /// A mesh's chain is its owner then each ancestor, and a parent cycle
-    /// ends it.
-    #[test]
-    fn chains_follow_parents_and_stop_at_cycles() {
-        let mut world = World::new();
-        let root = world.spawn();
-        let mid = world.spawn();
-        let owner = world.spawn();
-        world.insert(mid, Parent(root));
-        world.insert(owner, Parent(mid));
-        assert_eq!(chain_of(&world, owner), vec![owner, mid, root]);
-        world.insert(root, Parent(owner));
-        assert_eq!(chain_of(&world, owner), vec![owner, mid, root]);
     }
 
     /// A crowd that changes every frame, four times what a frame takes: those
@@ -4126,7 +4009,7 @@ mod culling_tests {
             rays.entries.insert(
                 holder,
                 Entry {
-                    chain: Vec::new(),
+                    placed: false,
                     state: Ok(template),
                 },
             );
@@ -4274,7 +4157,7 @@ mod culling_tests {
                 rays.entries.insert(
                     entity,
                     Entry {
-                        chain: vec![entity],
+                        placed: false,
                         state: Ok(traced),
                     },
                 );
@@ -4404,7 +4287,7 @@ mod culling_tests {
             rays.entries.insert(
                 entity,
                 Entry {
-                    chain: vec![entity],
+                    placed: false,
                     state: Ok(traced(
                         key(i % 48),
                         // Told apart by their first index.
