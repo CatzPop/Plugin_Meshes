@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
-use helio_asset_compat::gltf_materials::{split_glb, MaterialExtras};
+use helio_asset_compat::gltf_materials::{MaterialExtras, split_glb};
 use plugin_editor_api::SourceImageRole;
 use serde_json::Value;
 
@@ -143,8 +143,7 @@ impl GltfDocument {
     /// base colour and roughness of a dielectric (the model's own metal
     /// reading is not made: a specular colour is not a metallic factor).
     pub fn spec_gloss(&self, index: usize) -> Option<SpecGloss> {
-        let ext = &self.json["materials"].get(index)?["extensions"]
-            ["KHR_materials_pbrSpecularGlossiness"];
+        let ext = &self.json["materials"].get(index)?["extensions"]["KHR_materials_pbrSpecularGlossiness"];
         if !ext.is_object() {
             return None;
         }
