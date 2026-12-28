@@ -1,4 +1,4 @@
-//! Virtual-geometry shared formats (plan: `.agents/plans/virtual-geometry.md`).
+//! Virtual-geometry shared formats (plan: `docs/public/docs/engine-dev/geometry/virtual-geometry.md`).
 //!
 //! Single source of truth for every struct and bit layout that crosses the
 //! offline builder (`helio-vg-build`), the streamer (`helio-vg-stream`) and
