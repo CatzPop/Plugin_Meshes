@@ -1,4 +1,4 @@
-//! Virtual geometry GPU culling and selection (plan: `.agents/plans/virtual-geometry.md`
+//! Virtual geometry GPU culling and selection (plan: `docs/public/docs/engine-dev/geometry/virtual-geometry.md`
 //! sections 2.1, 4, 5.3).
 //!
 //! One instance-agnostic traversal answers "which clusters of which instances
@@ -644,7 +644,11 @@ pub mod stats_ext {
     /// The waves of the workgroup that went through the most: how long the early phase's chain of
     /// work is, whatever the device runs side by side.
     pub const WAVES_LONGEST: u32 = 11;
-    pub const COUNT: u32 = 12;
+    /// The views something is missing in ([`COARSER`]) and those an instance was walked for
+    /// ([`INSTANCES_WALKED`]), a bit a view: kept by a cull of several ([`super::FLAG_VIEWS`]).
+    pub const VIEWS_COARSER: u32 = 12;
+    pub const VIEWS_WALKED: u32 = 13;
+    pub const COUNT: u32 = 14;
 }
 
 /// A decoded stats sample (one to a few frames old: the async readback of
@@ -801,6 +805,8 @@ pub const FLAG_ONE_CUT_OUT_BIN: u32 = 512;
 pub const FLAG_COMPOSED_NO_DEPTH: u32 = 128;
 /// No decision remembers last frame's ([`crate::VgCullConfig::history`] off).
 pub const FLAG_NO_HISTORY: u32 = 1024;
+/// The run keeps which of its views lack something ([`crate::VgCullConfig::views`]).
+pub const FLAG_VIEWS: u32 = 2048;
 
 // ── Shader assembly ────────────────────────────────────────────────────────
 
@@ -861,6 +867,7 @@ pub fn wgsl_constants() -> String {
     u("VGC_FLAG_ONE_CUT_OUT_BIN", FLAG_ONE_CUT_OUT_BIN);
     u("VGC_FLAG_COMPOSED_NO_DEPTH", FLAG_COMPOSED_NO_DEPTH);
     u("VGC_FLAG_NO_HISTORY", FLAG_NO_HISTORY);
+    u("VGC_FLAG_VIEWS", FLAG_VIEWS);
     u("VGC_ST_REPORT", state::REPORT);
     u("VGC_ST_STATX", state::STATS_EXT);
     u("VGC_WAVE_MAX", WAVE_MAX);
@@ -877,6 +884,8 @@ pub fn wgsl_constants() -> String {
         ("WAVES_WORKED", stats_ext::WAVES_WORKED),
         ("WAVES_IDLE", stats_ext::WAVES_IDLE),
         ("WAVES_LONGEST", stats_ext::WAVES_LONGEST),
+        ("VIEWS_COARSER", stats_ext::VIEWS_COARSER),
+        ("VIEWS_WALKED", stats_ext::VIEWS_WALKED),
         ("COUNT", stats_ext::COUNT),
     ] {
         u(&format!("VGC_STATX_{name}"), v);

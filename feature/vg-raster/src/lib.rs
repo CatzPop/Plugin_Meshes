@@ -1,4 +1,4 @@
-//! Virtual-geometry raster (plan `.agents/plans/virtual-geometry.md`, T6 + T7).
+//! Virtual-geometry raster (plan `docs/public/docs/engine-dev/geometry/virtual-geometry.md`, T6 + T7).
 //!
 //! * **Tier 1** (macro geometry): hardware raster by vertex pulling. Four
 //!   `draw_indirect` calls, one per triangle-count bin (32/64/96/128);

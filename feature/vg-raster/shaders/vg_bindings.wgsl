@@ -107,12 +107,16 @@ fn vg_material_of(c: VgInstanceContext, cl: VgCluster) -> u32 {
 // Whether the instance of the last `vg_cluster_transform` shows its other faces
 // (`VG_INST_REVERSED_FACES`): `vg_is_mirrored` answers for that cluster.
 var<private> vg_reversed: bool = false;
+// The camera that instance is drawn with: the kernel's view, or the instance's own of
+// a cull of several (`vg_inst_view`).
+var<private> vg_drawn_view: u32 = 0u;
 
 // The transform of the cluster's object: what places its vertices, except a
 // composed instance's, whose parts are placed each by its own rule
 // (`vg_part_transform`).
 fn vg_cluster_transform(c: VgInstanceContext) -> mat4x4<f32> {
     vg_reversed = (c.flags & VG_INST_REVERSED_FACES) != 0u;
+    vg_drawn_view = vg_params.view_index + vg_inst_view(c.flags);
     return vg_context_matrix(c);
 }
 
@@ -125,7 +129,7 @@ fn vg_cluster_transform(c: VgInstanceContext) -> mat4x4<f32> {
 // it once a part (`vg_cluster_place.wgsl`).
 fn vg_part_transform(c: VgInstanceContext, cl: VgCluster, m: mat4x4<f32>, offset: u32) -> mat4x4<f32> {
     return vg_composed_matrix_dithered(VgComposedRef(c.parts_base, c.rank_base), vg_cluster_part(cl) + offset, m,
-        vg_cameras[vg_params.view_index].view_proj, f32(vg_params.height));
+        vg_cameras[vg_drawn_view].view_proj, f32(vg_params.height));
 }
 
 // The matrix that places local vertex `v` of a cluster `cl` (slot `cs`) that is
@@ -158,7 +162,7 @@ fn vg_part_keep(c: VgInstanceContext, cs: u32, cl: VgCluster, m: mat4x4<f32>, v:
         return VG_COMPOSED_KEEP_ALL;
     }
     return vg_composed_keep(VgComposedRef(c.parts_base, c.rank_base), vg_cluster_part(cl) + vgd_vertex_part(cs, cl, v), m,
-        vg_cameras[vg_params.view_index].view_proj, f32(vg_params.height));
+        vg_cameras[vg_drawn_view].view_proj, f32(vg_params.height));
 }
 
 // Whether the dither of thinned parts leaves this pixel to what is behind
@@ -216,14 +220,14 @@ fn vg_placed_point(mv: mat4x4<f32>, h: VgdPos, i: u32) -> vec4<f32> {
 
 // A placed point in clip space.
 fn vg_placed_clip(world: vec4<f32>) -> vec4<f32> {
-    return vg_cameras[vg_params.view_index].view_proj * world;
+    return vg_cameras[vg_drawn_view].view_proj * world;
 }
 
 // Winding flips under a negative-determinant (mirrored) transform, and in a
 // mirrored view (a planar reflection, `helio_core::view`), and for an instance
 // that shows its other faces; two of them flip it back.
 fn vg_is_mirrored(m: mat4x4<f32>) -> bool {
-    let view_mirrored = (vg_cameras[vg_params.view_index].view_info.y & HELIO_VIEW_MIRRORED) != 0u;
+    let view_mirrored = (vg_cameras[vg_drawn_view].view_info.y & HELIO_VIEW_MIRRORED) != 0u;
     return (dot(cross(m[0].xyz, m[1].xyz), m[2].xyz) < 0.0) != (view_mirrored != vg_reversed);
 }
 
