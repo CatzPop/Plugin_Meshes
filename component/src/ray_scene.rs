@@ -146,7 +146,6 @@ use pulsar_scene_model::attachments::ComponentOwner;
 use pulsar_scene_model::{Parent, SpaceSlot, Transform, Visibility};
 use pulsar_scenedb::gpu::{GpuMirrorHandle, SceneGpuStore, VarLenHandle};
 use pulsar_scenedb::{ChangeCursor, ChangeRead, ComponentChange, Entity, World};
-use rayon::prelude::*;
 // A crowd looks its entities up by the ten thousand a frame, and nobody
 // outside chooses the keys.
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -541,11 +540,12 @@ impl Below {
 
 /// Where a mesh that moved is now.
 struct Placed {
-    matrix: DMat4,
-    /// `matrix` as the TLAS takes it.
+    entity: Entity,
+    slot: Option<usize>,
+    /// Its matrix as the TLAS takes it.
     transform: [f32; 12],
-    center: DVec3,
-    radius: f64,
+    /// It has light sources among its rows.
+    emits: bool,
     /// The culling traces it and did not before, or its BLAS is wanted and
     /// was not, or the other way round.
     changes_sides: bool,
@@ -628,8 +628,6 @@ pub struct WorldRayScene {
     below: EntityMap<Below>,
     /// [`Self::prepare`]'s meshes to place, empty between frames.
     moved: EntityMap<()>,
-    /// [`Self::place`]'s working memory.
-    placed: Vec<Option<Placed>>,
     /// Meshes whose skip clears without a journaled change.
     waiting: HashSet<Entity>,
     /// Characters traced in the pose before until the BLAS of the shared one
@@ -798,7 +796,6 @@ impl WorldRayScene {
             entries: EntityMap::default(),
             below: EntityMap::default(),
             moved: EntityMap::default(),
-            placed: Vec::new(),
             waiting: HashSet::default(),
             pose_waits: HashMap::default(),
             late_refits: (0, f64::INFINITY),
@@ -1172,25 +1169,12 @@ impl WorldRayScene {
 
     /// Whether the criterion leaves `traced` out at this frame's eye.
     fn culls(&self, traced: &Traced) -> bool {
-        traced.template
-            || leaves_out(
-                &self.settings,
-                self.eye,
-                traced.center,
-                traced.radius,
-                traced.culled,
-            )
+        leaves_out(&self.settings, self.eye, traced)
     }
 
     /// Whether `traced` wants its BLAS built at this frame's eye ([`wants_built`]).
     fn wants_structure(&self, traced: &Traced) -> bool {
-        wants_built(
-            &self.settings,
-            self.eye,
-            traced,
-            traced.center,
-            traced.radius,
-        )
+        wants_built(&self.settings, self.eye, traced)
     }
 
     /// One near mesh more for the BLAS `key`, whose triangles are at `source`: it
@@ -2455,63 +2439,55 @@ impl WorldRayScene {
     }
 
     /// Re-place the traced meshes of `moved` after a transform change above
-    /// them: where each is now on every core (a crowd is thousands, and its
-    /// chains are read from the world), then written in turn.
+    /// them: each on whichever core is free (a crowd is thousands, and its
+    /// chains are read from the world), then what they share in turn.
     fn place(&mut self, world: &World, moved: &[Entity]) {
-        let (entries, settings, eye) = (&self.entries, &self.settings, self.eye);
-        let origin = self.origin;
-        let mut all = std::mem::take(&mut self.placed);
-        moved
-            .par_iter()
-            .with_min_len(PLACED_TOGETHER)
-            .map(|entity| {
-                let entry = entries.get(entity)?;
-                let traced = entry.state.as_ref().ok()?;
-                let matrix = pulsar_scene_model::hierarchy_transform::world_matrix_of(
-                    world,
-                    *entry.chain.first()?,
-                )?;
-                let (center, radius) = world_sphere(matrix, traced.bounds_local);
-                let culled =
-                    traced.template || leaves_out(settings, eye, center, radius, traced.culled);
-                let near = wants_built(settings, eye, traced, center, radius);
-                Some(Placed {
-                    matrix,
-                    transform: tlas_transform(matrix, origin),
-                    center,
-                    radius,
-                    changes_sides: culled != traced.culled || near != traced.near,
-                })
+        let (settings, eye, origin) = (&self.settings, self.eye, self.origin);
+        let place = |entity: &Entity, entry: &mut Entry| {
+            let traced = entry.state.as_mut().ok()?;
+            let matrix = pulsar_scene_model::hierarchy_transform::world_matrix_of(
+                world,
+                *entry.chain.first()?,
+            )?;
+            traced.world = matrix;
+            (traced.center, traced.radius) = world_sphere(matrix, traced.bounds_local);
+            let changes_sides = leaves_out(settings, eye, traced) != traced.culled
+                || wants_built(settings, eye, traced) != traced.near;
+            // Its emitters move with it, culled or not.
+            let emits = matches!(traced.key, BlasKey::Mesh { .. })
+                && traced.rows.iter().any(|row| row.emitter != 0);
+            (traced.slot.is_some() || emits || changes_sides).then(|| Placed {
+                entity: *entity,
+                slot: traced.slot,
+                transform: tlas_transform(matrix, origin),
+                emits,
+                changes_sides,
             })
-            .collect_into_vec(&mut all);
-        for (&entity, placed) in moved.iter().zip(all.drain(..)) {
-            let Some(placed) = placed else {
-                continue;
-            };
-            let Some(Ok(traced)) = self.entries.get_mut(&entity).map(|e| &mut e.state) else {
-                continue;
-            };
-            traced.world = placed.matrix;
-            (traced.center, traced.radius) = (placed.center, placed.radius);
-            let transform = placed.transform;
-            if let Some(slot) = traced.slot {
-                self.instances[slot].transform = transform;
+        };
+        let placed = self.entries.par_each(moved, PLACED_TOGETHER, place);
+        for placed in placed.into_iter().flatten().flatten() {
+            if let Some(slot) = placed.slot {
+                self.instances[slot].transform = placed.transform;
                 self.moved_slots.push(slot);
             }
-            // Its emitters move with it, culled or not.
-            if matches!(traced.key, BlasKey::Mesh { .. }) {
-                for (section, row) in traced.rows.iter().enumerate() {
+            if placed.emits {
+                let entry = self.entries.get(&placed.entity);
+                let traced = entry.and_then(|entry| entry.state.as_ref().ok());
+                let rows = traced.into_iter().flat_map(|traced| &traced.rows);
+                for (section, row) in rows.enumerate() {
                     if row.emitter != 0 {
-                        self.emitters
-                            .set_transform(entity_bits(entity), section as u32, transform);
+                        self.emitters.set_transform(
+                            entity_bits(placed.entity),
+                            section as u32,
+                            placed.transform,
+                        );
                     }
                 }
             }
             if placed.changes_sides {
-                self.cull(entity);
+                self.cull(placed.entity);
             }
         }
-        self.placed = all;
     }
 
     /// Build queued BLASes, up to the frame's triangle budget.
@@ -3874,29 +3850,17 @@ fn world_sphere(matrix: DMat4, local: [f32; 4]) -> (DVec3, f64) {
     (center, r.max(0.0) * scale)
 }
 
-/// Whether the culling leaves out a mesh of this world sphere for an eye at
-/// `eye`; one it traces (`culled` is false) it keeps a little longer.
-fn leaves_out(
-    settings: &RayTracingSettings,
-    eye: DVec3,
-    center: DVec3,
-    radius: f64,
-    culled: bool,
-) -> bool {
-    let slack = if culled { 1.0 } else { CULLING_SLACK };
-    !settings.traces(center.distance(eye), radius, slack)
+/// Whether the culling leaves out `traced` for an eye at `eye`; one it traces
+/// it keeps a little longer.
+fn leaves_out(settings: &RayTracingSettings, eye: DVec3, traced: &Traced) -> bool {
+    let slack = if traced.culled { 1.0 } else { CULLING_SLACK };
+    traced.template || !settings.traces(traced.center.distance(eye), traced.radius, slack)
 }
 
-/// Whether `traced`, at this world sphere, wants its BLAS built for an eye at
-/// `eye`: it is traced or will be soon. Always, where structures are not
-/// streamed or its BLAS is its own.
-fn wants_built(
-    settings: &RayTracingSettings,
-    eye: DVec3,
-    traced: &Traced,
-    center: DVec3,
-    radius: f64,
-) -> bool {
+/// Whether `traced` wants its BLAS built for an eye at `eye`: it is traced or
+/// will be soon. Always, where structures are not streamed or its BLAS is its
+/// own.
+fn wants_built(settings: &RayTracingSettings, eye: DVec3, traced: &Traced) -> bool {
     let slack = if traced.near {
         PREFETCH * CULLING_SLACK
     } else {
@@ -3905,7 +3869,7 @@ fn wants_built(
     !settings.stream_structures
         || traced.template
         || !matches!(traced.key, BlasKey::Mesh { .. })
-        || settings.traces(center.distance(eye), radius, slack)
+        || settings.traces(traced.center.distance(eye), traced.radius, slack)
 }
 
 /// The segments `sections` of the static mesh at `source` in the pools
