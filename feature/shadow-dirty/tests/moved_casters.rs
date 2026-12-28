@@ -404,13 +404,13 @@ fn moved_casters_dirty_the_pages_they_leave_and_enter() {
     // Two casters in three of a face move four columns to the right, and every
     // ninth face's stay where they are.
     let mut wanted = vec![(0, 0); FACES];
-    for i in 0..CASTERS {
+    for (i, caster) in casters.iter_mut().enumerate() {
         let (face, [column, row]) = place(i);
         if i / FACES % 3 == face % 3 || face % 9 == 0 {
             continue;
         }
         let to = [column + 4, row];
-        casters[i] = instance((face, to), i as u32, i % 2 == 0);
+        *caster = instance((face, to), i as u32, i % 2 == 0);
         if face != WITHOUT_TILE {
             wanted[face].0 = 1;
             wanted[face].1 |= page_bit([column, row]) | page_bit(to);
