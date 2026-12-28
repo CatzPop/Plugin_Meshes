@@ -18,6 +18,9 @@ pub const REPRESENTATION_SUPPRESSED: u32 = 1;
 pub const REPRESENTATION_IMPOSTOR: u32 = 2;
 /// The row is its instance's first section: the one an impostor draws for.
 pub const REPRESENTATION_IMPOSTOR_FIRST: u32 = 4;
+/// With [`REPRESENTATION_SUPPRESSED`]: what draws the instance instead draws the camera's own
+/// view only, so views through portals still draw the classic geometry.
+pub const REPRESENTATION_PORTAL_CLASSIC: u32 = 8;
 /// The impostor's atlas slot is in the bits from here up, in every section's
 /// row of an instance with [`REPRESENTATION_IMPOSTOR`].
 pub const REPRESENTATION_SLOT_SHIFT: u32 = 8;
