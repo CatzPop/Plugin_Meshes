@@ -140,3 +140,22 @@ fn only_loose_leaves_become_cells() {
     let mesh = crown(20_000, 0.02);
     assert!(cook(&mesh) == cook(&mesh), "two cooks differ");
 }
+
+/// Leaves farther apart than the first limit reaches get simpler all the same, without cells too
+/// (their attributes cannot be read here): not only the few groups that get through at once.
+#[test]
+fn scattered_leaves_get_simpler() {
+    let mut mesh = crown(40_000, 0.02);
+    mesh.attributes = vec![0; mesh.positions.len() * 12];
+    mesh.stride = 12;
+    let bytes = cook(&mesh);
+    let r = VgeoReader::parse(&bytes).unwrap();
+    // Five leaves across. An error twice as large halves the triangles, or it is not worth its level.
+    let mut last = mesh.tri_count();
+    for error in [0.1f32, 0.2, 0.4] {
+        let (_, drawn) = cut(&r, error);
+        println!("error {error}: {drawn} drawn");
+        assert!(drawn * 2 <= last, "at {error}: {drawn} after {last}");
+        last = drawn;
+    }
+}

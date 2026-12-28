@@ -85,7 +85,7 @@ pub use skin::Skin;
 /// stalks, also from groups that simplified well enough, and measures a two-sided sheet
 /// as wide as one side.
 /// Revision 25 (23 and 24 were never merged) goes on in volume cells where a mesh of loose
-/// pieces takes fewer of them.
+/// pieces takes fewer of them, and lets clusters that waited two levels move further.
 pub const COOK_REVISION: u32 = 25;
 
 pub fn is_current_cook(header: &helio_vg_format::VgeoHeader) -> bool {

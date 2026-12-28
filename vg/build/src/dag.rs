@@ -18,7 +18,11 @@
 //! [`ACCEPT`] of its triangles within its limit keeps them: its clusters pass
 //! to the next level unchanged and are regrouped there with neighbours whose
 //! errors (and so the limit) have grown, under a new partition with different
-//! locked borders. When no group of a level makes progress, the level's limits
+//! locked borders. Where that is no help either, because the neighbours wait as
+//! well, a level has elapsed for them all the same: from the second time on, a
+//! cluster that waits doubles the limit of its next group. Loose leaves a little
+//! too far apart for their first limit would otherwise wait for good, among a
+//! few groups that got through. When no group of a level makes progress, the level's limits
 //! double (as if a level had elapsed) until a group does, or until every
 //! limit exceeds its group's diameter, past which no error limit constrains
 //! anything and the remaining clusters become roots.
@@ -43,7 +47,7 @@
 //!   All clusters sharing a consumer share `parent_error`/`parent_sphere`;
 //!   they are exactly the clusters the hierarchy leaves enumerate.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use rayon::prelude::*;
 
@@ -557,6 +561,8 @@ pub(crate) fn build_dag_observed(
     let mut chart: Option<Vec<u32>> = None;
     // In the second attempt, the level from which on more is free to move.
     let mut again: Option<u32> = None;
+    // The clusters that waited, and what the reference error of their next group is at least.
+    let mut waited: HashMap<u32, f32> = HashMap::new();
     // The size of the cells the next level is made of, once they are fewer than triangles.
     let mut cells: Option<f32> = None;
     loop {
@@ -631,7 +637,10 @@ pub(crate) fn build_dag_observed(
                 .map(|(g, tris)| {
                     let child = g
                         .iter()
-                        .map(|&c| dag.clusters[c as usize].self_error)
+                        .map(|c| {
+                            let waited = waited.get(c).copied().unwrap_or(0.0);
+                            dag.clusters[*c as usize].self_error.max(waited)
+                        })
                         .fold(0.0f32, f32::max);
                     let mut sum = 0.0f64;
                     for t in tris {
@@ -1067,15 +1076,26 @@ pub(crate) fn build_dag_observed(
             }
             done(Stage::Measure);
             let mut next: Vec<u32> = Vec::with_capacity(cur.len());
-            for ((((members, pieces), meas), (thinned, left_out)), sphere) in groups
+            let limits = reference.iter().map(|&(r, _)| GROWTH * r * relax);
+            for (((((members, pieces), meas), (thinned, left_out)), sphere), limit) in groups
                 .into_iter()
                 .zip(parts)
                 .zip(measured)
                 .zip(thinned)
                 .zip(spheres)
+                .zip(limits)
             {
+                let simplified = pieces.is_some();
                 let (Some(pieces), Some(meas)) = (pieces, meas) else {
                     // Kept its triangles: the clusters wait for the next level.
+                    if !simplified {
+                        for &c in &members {
+                            waited
+                                .entry(c)
+                                .and_modify(|least| *least = limit)
+                                .or_insert(0.0);
+                        }
+                    }
                     next.extend_from_slice(&members);
                     continue;
                 };
@@ -1182,6 +1202,7 @@ pub(crate) fn build_dag_observed(
             break;
         };
         (cur, level) = before.restore(&mut dag);
+        waited.clear();
         cells = None;
         again = Some(stalled.unwrap_or(level));
     }
