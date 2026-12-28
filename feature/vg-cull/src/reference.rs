@@ -641,7 +641,7 @@ fn walk_hierarchy(
 
 /// An orthographic shadow face: a box as wide as `2 * half_extent` across `right` and `down`,
 /// unbounded along `forward` (a caster anywhere towards or away from the light is listed), drawn
-/// into `texels` x `texels`. The CPU half of the face cull of `.agents/CLADE_PLAN.md` ("M4
+/// into `texels` x `texels`. The CPU half of the face cull of `docs/public/docs/engine-dev/geometry/clade.md` ("M4
 /// revised"); `vg_cull.wgsl` has no orthographic mode yet, so nothing in the frame uses it.
 #[derive(Clone, Copy, Debug)]
 pub struct OrthoFace {

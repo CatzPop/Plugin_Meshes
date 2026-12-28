@@ -130,7 +130,7 @@ fn visit_leaf(node: VgBvhNode, volume: GpuPortalVolume, chain: GpuPortalChain) {
         }
         let inst = instances[row];
         // Only the scene's rows: a published instance (a Clade's) is not shown
-        // through portals yet (`.agents/CLADE_PLAN.md`, M3).
+        // through portals yet (`docs/public/docs/engine-dev/geometry/clade.md`, M3).
         if (inst.flags & VG_INST_ENABLED) == 0u || inst.object_row >= arrayLength(&objects) {
             continue;
         }
