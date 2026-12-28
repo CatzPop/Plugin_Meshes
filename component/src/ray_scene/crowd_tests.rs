@@ -320,6 +320,77 @@ fn the_nearest_are_refit_first() {
     assert_eq!(stage.rays.late_poses(), (0, None));
 }
 
+/// A character drawn as clusters is a cut of its finest level: its rows say so, whatever level it is
+/// traced as, and say it no more once it is drawn as it is traced.
+#[test]
+fn a_ray_knows_that_a_character_is_drawn_as_clusters() {
+    use skeletal_assets::skmesh::{MeshLod, MeshSection, SkinnedVertex};
+    let Some(mut stage) = Stage::new() else {
+        eprintln!("skipping: no GPU adapter with ray queries available");
+        return;
+    };
+    let lod = |top: f32, screen_size_threshold: f32| MeshLod {
+        screen_size_threshold,
+        vertices: [
+            [-1.0, 0.0, -1.0],
+            [1.0, 0.0, -1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, top, 0.0],
+        ]
+        .map(|position| SkinnedVertex {
+            position,
+            normal: [0.0, 1.0, 0.0],
+            weights: [1.0, 0.0, 0.0, 0.0],
+            ..Default::default()
+        })
+        .into(),
+        indices: vec![0, 3, 1, 1, 3, 2, 2, 3, 0],
+        sections: vec![MeshSection {
+            first_index: 0,
+            index_count: 9,
+            material_slot: 0,
+        }],
+    };
+    let mut asset = (*stage.asset).clone();
+    asset.lods = vec![lod(0.25, 1.0), lod(0.0, 0.5)];
+    let who = stage.character();
+    let mut mesh = stage.world.get_mut::<SkeletalMeshComponent>(who).unwrap();
+    mesh.hold(&asset);
+    mesh.set_palette(vec![Mat4::IDENTITY.to_cols_array_2d()]);
+    drop(mesh);
+    let row = |stage: &Stage| {
+        let Some(Ok(traced)) = stage.rays.entries.get(&who).map(|e| &e.state) else {
+            panic!("not traced");
+        };
+        assert_eq!(traced.rows[0].copy_error, 0.0);
+        let mesh = stage.world.get::<SkeletalMeshComponent>(who).unwrap();
+        (is_cut(&traced.rows), mesh.level())
+    };
+    stage.frame();
+    stage.frames(2, 1);
+    assert_eq!(row(&stage), (true, 0), "traced as its finest level");
+
+    let small = |stage: &mut Stage| {
+        let mesh = stage.world.get::<SkeletalMeshComponent>(who).unwrap();
+        mesh.drawn_as(0.1, true);
+        crate::components::choose_skinned_levels(&mut stage.world);
+    };
+    small(&mut stage);
+    stage.frames(3, 1);
+    assert_eq!(row(&stage), (true, 1), "traced as the flat one");
+
+    let clusters = |stage: &mut Stage, on: bool| {
+        let mut mesh = stage.world.get_mut::<SkeletalMeshComponent>(who).unwrap();
+        mesh.virtual_geometry = on;
+    };
+    clusters(&mut stage, false);
+    stage.frames(2, 1);
+    assert_eq!(row(&stage), (false, 1), "drawn as it is traced");
+    clusters(&mut stage, true);
+    stage.frames(2, 1);
+    assert_eq!(row(&stage), (true, 1), "and as clusters again");
+}
+
 /// What a crowd costs the thread that prepares a frame, where everyone moves
 /// and goes on to another shared pose every frame:
 ///
