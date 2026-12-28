@@ -14,37 +14,24 @@
 //! switch coarser in area; 16 keeps the locked fraction of an interior group
 //! near a quarter of its vertices at 128-triangle clusters. While the whole
 //! level fits one group it becomes one group, with no interior border at all.
-//!
-//! Loose pieces, such as leaves, share no vertices and lock none whatever the
-//! size, so groups of 4 let the cut follow the error more closely there: 2 to
-//! 27 % fewer clusters tested and 14 to 39 % fewer triangles drawn than with
-//! 16. It was slower all the same. The cull walks a tree with a leaf a group,
-//! and a group costs it as much as four clusters: with three to four times the
-//! groups the early cull took 0.2 to 0.6 ms more in every view of the museum
-//! (RTX 4090), and the raster gained less.
-
-use std::collections::HashMap;
 
 use crate::dag::ClusterNode;
 use crate::mesh::VertexStore;
-use crate::room::{Load, ROOM};
 
 /// Clusters per group the partitioner aims for.
 pub(crate) const TARGET_GROUP: usize = 16;
 
-/// Returns groups of ids taken from `cur` (each id indexes `clusters`), none
-/// larger than a page holds. `loads` is what each of `cur` takes of one.
+/// Returns groups of ids taken from `cur` (each id indexes `clusters`).
+/// `cap` is the largest group a page holds.
 pub fn partition(
     vs: &VertexStore,
     cur: &[u32],
     clusters: &[ClusterNode],
-    loads: &[Load],
+    cap: usize,
 ) -> Vec<Vec<u32>> {
-    let level: Load = loads.iter().copied().sum();
-    if level.fits() {
+    if cur.len() <= cap {
         return vec![cur.to_vec()];
     }
-    let load: HashMap<u32, Load> = cur.iter().copied().zip(loads.iter().copied()).collect();
     // Position ids of the level, compacted.
     let mut pids: Vec<u32> = cur
         .iter()
@@ -68,8 +55,7 @@ pub fn partition(
     let vertices = meshopt::VertexDataAdapter::new(bytemuck::cast_slice(&positions), 12, 0)
         .expect("packed float3 positions");
     // The partitioner may exceed its target by a third.
-    let in_a_page = ROOM * cur.len() / level.bytes;
-    let target = TARGET_GROUP.min(in_a_page * 3 / 4).max(1);
+    let target = TARGET_GROUP.min(cap * 3 / 4).max(1);
     let mut part = vec![0u32; cur.len()];
     let n =
         meshopt::partition_clusters_with_positions(&mut part, &indices, &counts, &vertices, target);
@@ -82,7 +68,7 @@ pub fn partition(
     // (spatially, so the halves stay compact).
     let mut out = Vec::with_capacity(groups.len());
     while let Some(mut g) = groups.pop() {
-        if g.iter().map(|c| load[c]).sum::<Load>().fits() {
+        if g.len() <= cap {
             out.push(g);
             continue;
         }
