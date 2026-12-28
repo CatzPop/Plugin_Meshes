@@ -248,64 +248,6 @@ impl MeshBvh {
     }
 }
 
-impl MeshBvh {
-    /// The square of `point`'s distance from the surface. It looks no further once it has found
-    /// `enough` or less, and that is what it says then.
-    fn nearest(&self, vertices: &[PackedVertex], point: Vec3, enough: f32) -> f32 {
-        let mut best = f32::INFINITY;
-        let mut open = vec![(0.0, 0u32)];
-        while let Some((off, node_id)) = open.pop() {
-            let Some(node) = self.nodes.get(node_id as usize) else {
-                continue;
-            };
-            if off >= best {
-                continue;
-            }
-            if node.children[0] != u32::MAX {
-                let mut children = node.children.map(|child| {
-                    let Some(node) = self.nodes.get(child as usize) else {
-                        return (f32::INFINITY, child);
-                    };
-                    let in_box = point.clamp(node.min.into(), node.max.into());
-                    (in_box.distance_squared(point), child)
-                });
-                // The nearer one is looked at first.
-                children.sort_by(|a, b| b.0.total_cmp(&a.0));
-                open.extend(children);
-                continue;
-            }
-            let [first, end] = node.triangle_range.map(|at| at as usize);
-            for Triangle(corners) in &self.triangles[first..end] {
-                let corners = corners.map(|v| Vec3::from(vertices[v as usize].position));
-                best = best.min(nearest_on_triangle(point, corners).distance_squared(point));
-                if best <= enough {
-                    return best;
-                }
-            }
-        }
-        best
-    }
-}
-
-/// How far the farthest of `points` is from the surface of a mesh: 0 without a point or a surface.
-pub(crate) fn farthest_from_surface(
-    points: impl IntoIterator<Item = Vec3>,
-    vertices: &[PackedVertex],
-    indices: &[u32],
-) -> f32 {
-    let surface = MeshBvh::build(vertices, indices);
-    if surface.nodes.is_empty() {
-        return 0.0;
-    }
-    let points = points.into_iter().filter(|point| point.is_finite());
-    points
-        .fold(0.0f32, |farthest, point| {
-            // One no farther than the farthest so far changes nothing.
-            farthest.max(surface.nearest(vertices, point, farthest))
-        })
-        .sqrt()
-}
-
 #[derive(Default)]
 struct Cache {
     entries: HashMap<MeshGeometryKey, CachedSpatialIndex>,
@@ -679,37 +621,6 @@ pub(crate) fn ray_triangle(origin: Vec3, direction: Vec3, [a, b, c]: [Vec3; 3]) 
     (distance >= 0.0 && distance.is_finite()).then_some(distance)
 }
 
-/// The point of a triangle nearest to `p` (Ericson, "Real-Time Collision Detection", 5.1.5).
-fn nearest_on_triangle(p: Vec3, [a, b, c]: [Vec3; 3]) -> Vec3 {
-    let (ab, ac) = (b - a, c - a);
-    let (d1, d2) = (ab.dot(p - a), ac.dot(p - a));
-    if d1 <= 0.0 && d2 <= 0.0 {
-        return a;
-    }
-    let (d3, d4) = (ab.dot(p - b), ac.dot(p - b));
-    if d3 >= 0.0 && d4 <= d3 {
-        return b;
-    }
-    let (d5, d6) = (ab.dot(p - c), ac.dot(p - c));
-    if d6 >= 0.0 && d5 <= d6 {
-        return c;
-    }
-    let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        return a + ab * (d1 / (d1 - d3));
-    }
-    let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        return a + ac * (d2 / (d2 - d6));
-    }
-    let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && d4 >= d3 && d5 >= d6 {
-        return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
-    }
-    let inside = (va + vb + vc).recip();
-    a + ab * (vb * inside) + ac * (vc * inside)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -817,64 +728,5 @@ mod tests {
             ),
             Some(1.0)
         );
-    }
-
-    /// Against every triangle by hand, over a bumpy sheet: from above, below, beside it and on it.
-    #[test]
-    fn the_farthest_point_is_found_as_by_trying_every_triangle() {
-        let height = |x: u32, y: u32| ((x * 7 + y * 13) % 5) as f32 * 0.2;
-        let at = |x: u32, y: u32| [x as f32, height(x, y), y as f32];
-        let vertex =
-            |p| PackedVertex::from_components(p, [0.0, 1.0, 0.0], [0.0; 2], [1.0, 0.0, 0.0], 1.0);
-        let vertices: Vec<_> = (0..81).map(|i| vertex(at(i % 9, i / 9))).collect();
-        let cell = |i: u32| [i, i + 9, i + 1, i + 1, i + 9, i + 10];
-        let cells = (0..72u32).filter(|i| i % 9 != 8);
-        let indices: Vec<u32> = cells.flat_map(cell).collect();
-        let points: Vec<Vec3> = (0..200u32)
-            .map(|i| {
-                let part = |step: u32| (i * step % 97) as f32 / 97.0;
-                Vec3::new(
-                    part(31) * 12.0 - 2.0,
-                    part(57) * 4.0 - 1.5,
-                    part(83) * 12.0 - 2.0,
-                )
-            })
-            .collect();
-        let by_hand = |point: Vec3| {
-            let triangles = indices.chunks_exact(3).map(|t| {
-                let corner = |k: usize| Vec3::from(vertices[t[k] as usize].position);
-                nearest_on_triangle(point, [corner(0), corner(1), corner(2)]).distance(point)
-            });
-            triangles.fold(f32::INFINITY, f32::min)
-        };
-        for point in &points {
-            let found = farthest_from_surface([*point], &vertices, &indices);
-            assert!((found - by_hand(*point)).abs() < 1e-5, "{point}: {found}");
-        }
-        let farthest = points.iter().map(|p| by_hand(*p)).fold(0.0, f32::max);
-        let found = farthest_from_surface(points, &vertices, &indices);
-        assert!((found - farthest).abs() < 1e-5, "{found}, not {farthest}");
-        let on = vertices.iter().map(|v| Vec3::from(v.position));
-        assert!(farthest_from_surface(on, &vertices, &indices) < 1e-5);
-        assert_eq!(farthest_from_surface([Vec3::ONE], &vertices, &[0, 1]), 0.0);
-    }
-
-    #[test]
-    fn the_nearest_point_of_a_triangle_is_in_it_on_an_edge_or_a_corner() {
-        let triangle = [Vec3::ZERO, Vec3::X, Vec3::Y];
-        for (point, nearest) in [
-            (Vec3::new(0.2, 0.3, 4.0), Vec3::new(0.2, 0.3, 0.0)),
-            (Vec3::new(-1.0, -2.0, 1.0), Vec3::ZERO),
-            (Vec3::new(3.0, -1.0, 0.0), Vec3::X),
-            (Vec3::new(-1.0, 5.0, 0.0), Vec3::Y),
-            (Vec3::new(0.4, -3.0, 0.0), Vec3::new(0.4, 0.0, 0.0)),
-            (Vec3::new(-2.0, 0.6, 1.0), Vec3::new(0.0, 0.6, 0.0)),
-            (Vec3::new(1.0, 1.0, 0.0), Vec3::new(0.5, 0.5, 0.0)),
-        ] {
-            assert!(
-                nearest_on_triangle(point, triangle).abs_diff_eq(nearest, 1e-6),
-                "{point}"
-            );
-        }
     }
 }

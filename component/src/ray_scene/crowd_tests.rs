@@ -320,10 +320,10 @@ fn the_nearest_are_refit_first() {
     assert_eq!(stage.rays.late_poses(), (0, None));
 }
 
-/// A character drawn as clusters is a cut of its finest level: its rows say so, with how far the
-/// level it is traced as is from that one, and say it no more once it is drawn as it is traced.
+/// A character drawn as clusters is a cut of its finest level: its rows say so, whatever level it is
+/// traced as, and say it no more once it is drawn as it is traced.
 #[test]
-fn a_ray_knows_how_far_the_clusters_are_from_what_it_traces() {
+fn a_ray_knows_that_a_character_is_drawn_as_clusters() {
     use skeletal_assets::skmesh::{MeshLod, MeshSection, SkinnedVertex};
     let Some(mut stage) = Stage::new() else {
         eprintln!("skipping: no GPU adapter with ray queries available");
@@ -362,11 +362,13 @@ fn a_ray_knows_how_far_the_clusters_are_from_what_it_traces() {
         let Some(Ok(traced)) = stage.rays.entries.get(&who).map(|e| &e.state) else {
             panic!("not traced");
         };
-        (is_cut(&traced.rows), traced.rows[0].copy_error)
+        assert_eq!(traced.rows[0].copy_error, 0.0);
+        let mesh = stage.world.get::<SkeletalMeshComponent>(who).unwrap();
+        (is_cut(&traced.rows), mesh.level())
     };
     stage.frame();
     stage.frames(2, 1);
-    assert_eq!(row(&stage), (true, 0.0), "traced as its finest level");
+    assert_eq!(row(&stage), (true, 0), "traced as its finest level");
 
     let small = |stage: &mut Stage| {
         let mesh = stage.world.get::<SkeletalMeshComponent>(who).unwrap();
@@ -375,7 +377,7 @@ fn a_ray_knows_how_far_the_clusters_are_from_what_it_traces() {
     };
     small(&mut stage);
     stage.frames(3, 1);
-    assert_eq!(row(&stage), (true, 0.25), "traced as the flat one");
+    assert_eq!(row(&stage), (true, 1), "traced as the flat one");
 
     let clusters = |stage: &mut Stage, on: bool| {
         let mut mesh = stage.world.get_mut::<SkeletalMeshComponent>(who).unwrap();
@@ -383,10 +385,10 @@ fn a_ray_knows_how_far_the_clusters_are_from_what_it_traces() {
     };
     clusters(&mut stage, false);
     stage.frames(2, 1);
-    assert_eq!(row(&stage), (false, 0.0), "drawn as it is traced");
+    assert_eq!(row(&stage), (false, 1), "drawn as it is traced");
     clusters(&mut stage, true);
     stage.frames(2, 1);
-    assert_eq!(row(&stage), (true, 0.25), "and as clusters again");
+    assert_eq!(row(&stage), (true, 1), "and as clusters again");
 }
 
 /// What a crowd costs the thread that prepares a frame, where everyone moves

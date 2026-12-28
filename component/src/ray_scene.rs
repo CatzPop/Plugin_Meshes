@@ -62,9 +62,8 @@
 //!   (`RAY_INSTANCE_SKINNED`) point the tracer at the cache, so a hit shades
 //!   from the skinned normal. One drawn as clusters is a cut of its finest
 //!   level and traced as the level it shows: its rows say so
-//!   (`RAY_INSTANCE_CUT`) and how far the two are apart (`copy_error`), so a
-//!   ray does not meet the traced one from under it. Characters that show a
-//!   shared pose
+//!   (`RAY_INSTANCE_CUT`), so a ray does not meet the traced one from under
+//!   it. Characters that show a shared pose
 //!   (`helio_component::skinning::SharedPose`) share its BLAS too, built once
 //!   and kept while the skin cache holds the pose, so a crowd costs rays an
 //!   instance each. It is built under the same budget, as near as the nearest
@@ -2210,11 +2209,14 @@ impl WorldRayScene {
         let (center, radius) = world_sphere(world_matrix, mesh.bounds_local);
         let geometry = mesh.geometry_key.0;
         let segments = segments_of(&sections);
-        // Drawn as clusters it is a cut of its finest level, traced as the level it shows.
-        let (cut, copy_error) = if mesh.clusters().is_some() {
-            (helio_mesh_api::RAY_INSTANCE_CUT, mesh.surface_error())
+        // Drawn as clusters it is a cut of its finest level, traced as the level it shows. That
+        // one is shown where it is less than a pixel off the finest, as the cut is, so what a
+        // ray passes for a cut covers both. How far a level is off at its worst place is no
+        // `copy_error`: elsewhere a ray would pass a real shadow, of an arm on the body.
+        let cut = if mesh.clusters().is_some() {
+            helio_mesh_api::RAY_INSTANCE_CUT
         } else {
-            (0, 0.0)
+            0
         };
         Ok(Traced {
             key: match skin.shared {
@@ -2241,7 +2243,7 @@ impl WorldRayScene {
                     skinned_vertex: skin.cache_vertex,
                     program: 0,
                     emitter: 0,
-                    copy_error,
+                    copy_error: 0.0,
                 })
                 .collect(),
             materials: sections.iter().map(|(_, material, _)| *material).collect(),
