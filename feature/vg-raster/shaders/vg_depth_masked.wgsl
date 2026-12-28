@@ -3,8 +3,14 @@
 // are kept, as every shadow caster's are: a leaf shades the ground whichever way
 // it faces the light.
 
+// What the test reads of `MVsOut` (`TileVsOut`, `vg_depth_tiles.wgsl`, has the same).
+struct DepthMaskedIn {
+    @location(1) uv: vec2<f32>,
+    @location(2) @interpolate(flat) material: u32,
+}
+
 @fragment
-fn fs_depth_masked(in: MVsOut) {
+fn fs_depth_masked(in: DepthMaskedIn) {
     // Derivatives first, in uniform control flow.
     let dx = dpdx(in.uv);
     let dy = dpdy(in.uv);

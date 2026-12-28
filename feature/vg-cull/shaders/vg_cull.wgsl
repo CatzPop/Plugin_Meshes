@@ -103,7 +103,8 @@ struct VgSeed {
 // `StaticObjectRow` (prepended, `helio_mesh_api::OBJECT_ROW_SNIPPET`): only
 // `transform` is read.
 
-@group(0) @binding(0) var<storage, read> cameras: array<Camera, 2>;
+// A camera a view (`view`). Every run but one of several views has one.
+@group(0) @binding(0) var<storage, read> cameras: array<Camera>;
 @group(0) @binding(1) var<uniform> params: CullParams;
 @group(0) @binding(2) var<storage, read> vg_instances: array<VgInstance>;
 @group(0) @binding(3) var<storage, read> objects: array<StaticObjectRow>;
@@ -203,9 +204,14 @@ struct Wave {
     share_dst: u32,
 }
 var<workgroup> wg_wave: Wave;
-var<workgroup> wg_planes: array<vec4<f32>, 5>;
+// Every view's frustum planes (`frustum_plane`), five a view.
+const PLANES: u32 = 5u * VG_INST_VIEWS;
+var<workgroup> wg_planes: array<vec4<f32>, PLANES>;
 // The same planes with the sides moved out by `params.ask_margin`.
-var<workgroup> wg_ask_planes: array<vec4<f32>, 5>;
+var<workgroup> wg_ask_planes: array<vec4<f32>, PLANES>;
+// The view the job this thread runs is of: its instance's (`vg_inst_view`), 0 for a job above the
+// instances.
+var<private> view: u32;
 
 // Emission staging (`emit_cluster`): the clusters a wave emits are collected
 // here and their bin slots reserved with one global atomic per bin per wave
@@ -257,6 +263,16 @@ fn spin_cut() {
 fn statx_add(i: u32) {
     if (params.flags & VGC_FLAG_STATS) != 0u {
         p_statx[i] += 1u;
+    }
+}
+
+// Sets the bit of the job's view in a word of the second block, for a cull of several views
+// (`VGC_FLAG_VIEWS`).
+fn view_mark(i: u32) {
+    if (params.flags & VGC_FLAG_VIEWS) == 0u { return; }
+    let bit = 1u << view;
+    if (atomicLoad(&state[VGC_ST_STATX + i]) & bit) == 0u {
+        atomicOr(&state[VGC_ST_STATX + i], bit);
     }
 }
 
@@ -332,7 +348,7 @@ fn hyst_mark(key: u32) {
 }
 
 fn vp_row(r: u32) -> vec4<f32> {
-    let m = cameras[0].view_proj;
+    let m = cameras[view].view_proj;
     return vec4<f32>(m[0][r], m[1][r], m[2][r], m[3][r]);
 }
 
@@ -355,22 +371,22 @@ fn frustum_plane(i: u32, reach: f32) -> vec4<f32> {
 // The view's clip plane (`helio_core::view`: a reflection's water, a portal's
 // destination), normalised, and whether the view has one.
 fn view_clip() -> vec4<f32> {
-    let p = cameras[0].clip_plane;
+    let p = cameras[view].clip_plane;
     return p / max(length(p.xyz), 1e-20);
 }
 fn view_clips() -> bool {
-    return (cameras[0].view_info.y & HELIO_VIEW_CLIPPED) != 0u;
+    return (cameras[view].view_info.y & HELIO_VIEW_CLIPPED) != 0u;
 }
 
 fn bound_in_frustum(b: VgBound) -> bool {
     for (var i = 0u; i < 5u; i++) {
-        if bound_outside(b, wg_planes[i]) { return false; }
+        if bound_outside(b, wg_planes[view * 5u + i]) { return false; }
     }
     return !(view_clips() && bound_outside(b, view_clip()));
 }
 
 fn view_depth_of(c: vec3<f32>) -> f32 {
-    return -(cameras[0].view * vec4<f32>(c, 1.0)).z;
+    return -(cameras[view].view * vec4<f32>(c, 1.0)).z;
 }
 
 // Projected size in pixels of an object-space error `err` (already scaled by
@@ -380,8 +396,8 @@ fn view_depth_of(c: vec3<f32>) -> f32 {
 // `reference::project_error`.
 fn proj_err(err: f32, c: vec3<f32>, r: f32) -> f32 {
     if err >= INF_ERR { return HUGE_PX; }
-    let d = max(view_depth_of(c) - r, cameras[0].position_near.w);
-    return err * cameras[0].proj[1][1] * 0.5 * f32(params.screen_height) / d;
+    let d = max(view_depth_of(c) - r, cameras[view].position_near.w);
+    return err * cameras[view].proj[1][1] * 0.5 * f32(params.screen_height) / d;
 }
 
 // An instance as the jobs below it use it: its `VgInstanceContext` row
@@ -473,6 +489,7 @@ fn sway_identity(ic: InstCtx) -> u32 {
 }
 
 fn ctx_unpack(id: u32, c: VgInstanceContext) -> InstCtx {
+    view = vg_inst_view(c.flags);
     var ic: InstCtx;
     ic.m = vg_context_matrix(c);
     ic.scale = c.scale;
@@ -568,8 +585,8 @@ const VGC_BUDGET_KEEP_PX: f32 = 128.0;
 // `center`, `radius`: the instance's bounds (its object row's).
 fn budget_tau_scale(center: vec3<f32>, radius: f32) -> f32 {
     if params.budget_scale <= 1.0 { return 1.0; }
-    let d = max(distance(center, cameras[0].position_near.xyz), cameras[0].position_near.w);
-    let r_px = radius * cameras[0].proj[1][1] * 0.5 * f32(params.screen_height) / d;
+    let d = max(distance(center, cameras[view].position_near.xyz), cameras[view].position_near.w);
+    let r_px = radius * cameras[view].proj[1][1] * 0.5 * f32(params.screen_height) / d;
     return clamp(params.budget_scale * VGC_BUDGET_KEEP_PX / max(r_px, 1.0), 1.0, params.budget_scale);
 }
 
@@ -605,20 +622,20 @@ fn occlusion_policy(key: u32, b: VgBound, inst_flags: u32) -> u32 {
     let current = (params.flags & VGC_FLAG_CURRENT_HIZ) != 0u;
     let two_phase = (params.flags & VGC_FLAG_TWO_PHASE) != 0u;
     if rp.phase == 0u {
-        if current && rp.hiz_valid != 0u && hiz_hides(hiz_tex, bound_rect(b, cameras[0].view_proj)) {
+        if current && rp.hiz_valid != 0u && hiz_hides(hiz_tex, bound_rect(b, cameras[view].view_proj)) {
             return POLICY_DROP;
         }
         if !two_phase { return POLICY_PROCESS; }
         if !hyst_test(key) { return POLICY_DEFER; }
         // Last frame's pyramid, seen as last frame saw it.
         if current {
-            if rp.aux_valid != 0u && hiz_hides(hiz_aux_tex, bound_rect(b, cameras[0].prev_view_proj)) { return POLICY_DEFER; }
-        } else if rp.hiz_valid != 0u && hiz_hides(hiz_tex, bound_rect(b, cameras[0].prev_view_proj)) {
+            if rp.aux_valid != 0u && hiz_hides(hiz_aux_tex, bound_rect(b, cameras[view].prev_view_proj)) { return POLICY_DEFER; }
+        } else if rp.hiz_valid != 0u && hiz_hides(hiz_tex, bound_rect(b, cameras[view].prev_view_proj)) {
             return POLICY_DEFER;
         }
         return POLICY_PROCESS;
     }
-    if rp.hiz_valid != 0u && hiz_hides(hiz_tex, bound_rect(b, cameras[0].view_proj)) { return POLICY_DROP; }
+    if rp.hiz_valid != 0u && hiz_hides(hiz_tex, bound_rect(b, cameras[view].view_proj)) { return POLICY_DROP; }
     return POLICY_PROCESS;
 }
 
@@ -835,10 +852,10 @@ fn rect_footprint(rect: vec4<f32>) -> Footprint {
 fn tile_footprint(cw: vec3<f32>, rw: f32) -> Footprint {
     var f: Footprint;
     f.ok = false;
-    let clip = cameras[0].view_proj * vec4<f32>(cw, 1.0);
+    let clip = cameras[view].view_proj * vec4<f32>(cw, 1.0);
     if clip.w <= 0.0 { return f; }
-    let d = max(view_depth_of(cw), cameras[0].position_near.w);
-    let r = vec2<f32>(rw * cameras[0].proj[1][1] * 0.5 * f32(params.screen_height) / d);
+    let d = max(view_depth_of(cw), cameras[view].position_near.w);
+    let r = vec2<f32>(rw * cameras[view].proj[1][1] * 0.5 * f32(params.screen_height) / d);
     let px = helio_ndc_to_uv(clip.xy / clip.w) * vec2<f32>(f32(params.screen_width), f32(params.screen_height));
     return rect_footprint(vec4<f32>(px - r, px + r));
 }
@@ -846,7 +863,7 @@ fn tile_footprint(cw: vec3<f32>, rw: f32) -> Footprint {
 // A bound's rectangle on the screen in pixels; an empty one (`rect_footprint`
 // ignores it) when it has none.
 fn bound_px(b: VgBound) -> vec4<f32> {
-    let r = bound_rect(b, cameras[0].view_proj);
+    let r = bound_rect(b, cameras[view].view_proj);
     if !r.ok { return vec4<f32>(1.0, 1.0, 0.0, 0.0); }
     let screen = vec2<f32>(f32(params.screen_width), f32(params.screen_height));
     return vec4<f32>(r.lo * screen, r.hi * screen);
@@ -1013,10 +1030,10 @@ fn choose_bin(tris: u32, ic: InstCtx, b: VgBound, edge: f32, longest: f32, limit
     // A cluster crossing the view's clip plane: the hardware raster clips it
     // per pixel.
     if view_clips() && bound_crosses(b, view_clip()) { return hw_bin; }
-    let slope_px = 0.5 * max(cameras[0].proj[0][0] * f32(params.screen_width),
-        cameras[0].proj[1][1] * f32(params.screen_height));
-    let px_per_unit = bound_px_per_unit(b, cameras[0].view_proj, cameras[0].position_near.xyz,
-        cameras[0].position_near.w, slope_px);
+    let slope_px = 0.5 * max(cameras[view].proj[0][0] * f32(params.screen_width),
+        cameras[view].proj[1][1] * f32(params.screen_height));
+    let px_per_unit = bound_px_per_unit(b, cameras[view].view_proj, cameras[view].position_near.xyz,
+        cameras[view].position_near.w, slope_px);
     let edge_px = edge * px_per_unit;
     // Hysteresis: a cluster becomes software at `limit` (the stateless
     // rule) and one that was software last frame stays so until its edge
@@ -1134,7 +1151,7 @@ fn composed_level(ic: InstCtx, row: u32) -> u32 {
 // any other holds the one part of that row. What is refused, every stage that places vertices would
 // collapse to points (`vg_composed_place`).
 fn composed_draws(ic: InstCtx, flags: u32, first: VgComposedPart) -> bool {
-    let vp = cameras[0].view_proj;
+    let vp = cameras[view].view_proj;
     let h = f32(params.screen_height);
     if (first.kind & VG_COMPOSED_KIND_CLUSTER) != 0u {
         return vg_composed_cluster_survives(ic.cref, first, ic.m, vp, h);
@@ -1154,7 +1171,7 @@ fn report_composed(ic: InstCtx, row: u32, first: VgComposedPart, triangles: u32)
     if (first.kind & VG_COMPOSED_KIND_CLUSTER) != 0u {
         lead = vg_composed_part(ic.cref, row + 1u);
     }
-    let f = vg_composed_factors(lead, ic.m, cameras[0].view_proj, f32(params.screen_height));
+    let f = vg_composed_factors(lead, ic.m, cameras[view].view_proj, f32(params.screen_height));
     let grow = max(f.x, f.y);
     if grow > VGC_RP_ENLARGED_MORE {
         report_add(VGC_RP_CLUSTERS_ENLARGED_MORE, 1u);
@@ -1199,7 +1216,7 @@ fn may_ask(cs: u32, ic: InstCtx, err: f32) -> bool {
 fn may_ask_within(b: VgBound, ic: InstCtx) -> bool {
     if params.ask_margin < 0.0 || (ic.flags & VG_INST_COMPOSED) != 0u { return true; }
     for (var i = 0u; i < 5u; i++) {
-        if bound_outside(b, wg_ask_planes[i]) { return false; }
+        if bound_outside(b, wg_ask_planes[view * 5u + i]) { return false; }
     }
     return !(view_clips() && bound_outside(b, view_clip()));
 }
@@ -1347,7 +1364,7 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
         // box grown by the most an enlarged part reaches, in pixels, at the
         // box's farthest point (where a pixel is the most of the world).
         first = vg_composed_part(ic.cref, vg_cluster_part(c));
-        let reach = bound_reach(b, vec3<f32>(cameras[0].view[0].z, cameras[0].view[1].z, cameras[0].view[2].z));
+        let reach = bound_reach(b, vec3<f32>(cameras[view].view[0].z, cameras[view].view[1].z, cameras[view].view[2].z));
         let growth = vg_composed_growth_px_of(first) / proj_err(1.0, b.c, -reach);
         b = bound_cluster(extent, ic.m, growth);
         edge += 2.0 * growth;
@@ -1366,7 +1383,7 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
         }
         if cone.w < 0.9999 && !two_sided {
             let axis = normalize((turned * vec4<f32>(cone.xyz, 0.0)).xyz);
-            let dv = b.c - cameras[0].position_near.xyz;
+            let dv = b.c - cameras[view].position_near.xyz;
             let sin_a = sqrt(max(1.0 - cone.w * cone.w, 0.0));
             if dot(dv, axis) >= sin_a * length(dv) + bound_radius(b) {
                 stat_add(VGC_STAT_CULLED_CONE);
@@ -1405,7 +1422,10 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
     let one_sided = (surface & (MATERIAL_FLAG_ALPHA_TEST | MATERIAL_FLAG_DOUBLE_SIDED)) == 0u;
     let limit = select(params.sw_edge_masked_px, params.sw_edge_px, one_sided);
     let bin = surface_bin(choose_bin(triangles, ic, b, edge, longest, limit, job_key(ic.key, job)), triangles, surface);
-    if coarser { statx_add(VGC_STATX_COARSER); }
+    if coarser {
+        statx_add(VGC_STATX_COARSER);
+        view_mark(VGC_STATX_VIEWS_COARSER);
+    }
     emit_cluster(inst, cs, bin, triangles, bound_px(b), fade);
 }
 
@@ -1613,7 +1633,7 @@ fn impostor_draws(flags: u32, center: vec3<f32>, radius: f32) -> bool {
     if (flags & VG_INST_IMPOSTOR) == 0u {
         return false;
     }
-    return mesh_impostor_takes(cameras[0], center, radius,
+    return mesh_impostor_takes(cameras[view], center, radius,
         f32(params.screen_height), params.impostor_switch);
 }
 
@@ -1696,9 +1716,10 @@ fn job_instance(job: vec2<u32>) {
     if id >= params.instance_count || id >= arrayLength(&vg_contexts) { return; }
     let inst = vg_instances[id];
     if (inst.flags & VG_INST_ENABLED) == 0u { return; }
+    view = vg_inst_view(inst.flags);
     let row = vgc_object(inst, 0u);
     if id < vg_seed.first &&
-        !helio_camera_sees_space(cameras[0], instance_coordinate_space(row.flags)) {
+        !helio_camera_sees_space(cameras[view], instance_coordinate_space(row.flags)) {
         return;
     }
     if inst.asset_slot >= arrayLength(&vg_asset_headers) { return; }
@@ -1763,6 +1784,7 @@ fn job_instance(job: vec2<u32>) {
     // finds it (in this phase or, deferred, in the late one).
     vg_contexts[id] = row_ctx;
     statx_add(VGC_STATX_INSTANCES_WALKED);
+    view_mark(VGC_STATX_VIEWS_WALKED);
     if counted { report_add(VGC_RP_INSTANCES_WALKED, 1u); }
     if try_root_shortcut(id, hdr, ic) { return; }
     let children = vg_nodes[root].children;
@@ -1839,6 +1861,7 @@ fn job_cluster(job: vec2<u32>) {
 
 fn process_job(job: vec2<u32>) {
     stat_add(VGC_STAT_JOBS);
+    view = 0u;
     switch job.y >> 30u {
         case 0u: { job_gcbvh(job); }
         case 1u: { job_asset_item(job); }
@@ -2079,9 +2102,10 @@ fn wave_plan(q: u32, holding: ptr<function, bool>, idle: ptr<function, u32>, wor
 // before the next wave can emit.
 @compute @workgroup_size(64)
 fn cs_traverse(@builtin(local_invocation_index) lid: u32) {
-    if lid < 5u {
-        wg_planes[lid] = frustum_plane(lid, 1.0);
-        wg_ask_planes[lid] = frustum_plane(lid, 1.0 + 2.0 * max(params.ask_margin, 0.0));
+    view = lid / 5u;
+    if lid < PLANES && view < arrayLength(&cameras) {
+        wg_planes[lid] = frustum_plane(lid % 5u, 1.0);
+        wg_ask_planes[lid] = frustum_plane(lid % 5u, 1.0 + 2.0 * max(params.ask_margin, 0.0));
     }
     if lid == 0u {
         atomicStore(&wg_top, 0u);
