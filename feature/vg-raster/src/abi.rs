@@ -181,14 +181,9 @@ mod tests {
         assert!(crate::shaders::TILE_RASTER.contains(&format!(
             "const VG_TILE_BIN_CAP_MAX: u32 = {TILE_BIN_CAP_MAX}u;"
         )));
-        // A thread and a part slot a triangle, and no vertex past a thread's two.
-        for slots in ["VG_CLUSTER_THREADS", "VG_PLACE_SLOTS"] {
-            assert!(crate::shaders::CLUSTER_PLACE.contains(&format!(
-                "const {slots}: u32 = {}u;",
-                helio_vg_format::CLUSTER_MAX_TRIS
-            )));
-        }
-        const _: () =
-            assert!(helio_vg_format::CLUSTER_MAX_VERTS <= 2 * helio_vg_format::CLUSTER_MAX_TRIS);
+        assert!(crate::shaders::CLUSTER_PLACE.contains(&format!(
+            "const VG_PLACE_SLOTS: u32 = {}u;",
+            helio_vg_format::CLUSTER_MAX_VERTS
+        )));
     }
 }
