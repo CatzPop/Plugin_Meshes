@@ -5,8 +5,9 @@
 //!
 //! - at a detail nothing is simplified at, a face holds the full mesh's depth: no caster is lost,
 //!   and none is drawn a second time (the classic list is counted);
-//! - at the default detail the outline moves by no more than the texel the cut promises, and the
-//!   surface by no more than that error and what quantising it adds;
+//! - at the default detail the outline moves by no more than the texel the cut promises, which may
+//!   uncover a caster less than two texels across, and the surface by no more than that error and
+//!   what quantising it adds;
 //! - a layer that was drawn before its detail streamed is drawn again when it has;
 //! - a redraw spread over several frames casts them once and loses none;
 //! - what moves casts into the dynamic layer from its clusters, where it moved to.
@@ -597,6 +598,9 @@ struct Apart {
     /// Texels only one holds one in, and those of them farther than a texel from the other's.
     alone: usize,
     outside: usize,
+    /// Texels only one holds one in with nothing of its own or the other's around them. The caster
+    /// is less than two texels across, so an outline that moves by one may cover no texel at all.
+    specks: usize,
     /// The depths apart where both do, in 65536ths of the range: the 99th percentile.
     depth: f32,
 }
@@ -618,10 +622,14 @@ fn compare(got: &mut Side, want: &mut Side, ground: &mut Side, moving: bool, whe
         let (a, b) = (got.depths(tile, moving), want.depths(tile, moving));
         let size = tile[2] as i32;
         let holds = |of: &[f32], i: usize| of[i] < empty[i];
-        let near = |of: &[f32], i: usize| {
+        // Whether a texel around `i`, or `i` itself, holds a caster (or is another face's).
+        let near = |of: &[f32], i: usize, itself: bool| {
             let (x, y) = (i as i32 % size, i as i32 / size);
             (-1..=1).any(|dy| {
                 (-1..=1).any(|dx| {
+                    if (dx, dy) == (0, 0) && !itself {
+                        return false;
+                    }
                     let (x, y) = (x + dx, y + dy);
                     x < 0 || y < 0 || x >= size || y >= size || holds(of, (y * size + x) as usize)
                 })
@@ -634,7 +642,14 @@ fn compare(got: &mut Side, want: &mut Side, ground: &mut Side, moving: bool, whe
                 (true, true) => depths.push((a[i] - b[i]).abs() * 65536.0),
                 (one, _) => {
                     apart.alone += 1;
-                    apart.outside += usize::from(!near(if one { &b } else { &a }, i));
+                    let (its, other) = if one { (&a, &b) } else { (&b, &a) };
+                    if !near(other, i, true) {
+                        if near(its, i, false) {
+                            apart.outside += 1;
+                        } else {
+                            apart.specks += 1;
+                        }
+                    }
                 }
             }
             seen += 1;
@@ -696,6 +711,7 @@ fn clusters_cast_the_shadow_of_the_mesh_they_are_cut_from() {
             assert_eq!(apart.outside, 0, "{when}: {apart:?}");
             if detail == FINEST {
                 // The rounding of positions computed two ways.
+                assert_eq!(apart.specks, 0, "{when}: {apart:?}");
                 assert!(
                     apart.alone * 200 <= apart.held && apart.depth < 4.0,
                     "{when}: {apart:?}"
