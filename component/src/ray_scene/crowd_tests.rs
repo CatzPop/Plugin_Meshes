@@ -99,15 +99,19 @@ impl Stage {
         entity
     }
 
-    /// Whether `entity` is traced in the shared pose it was last told to show.
-    fn traced_in(&self, entity: Entity, pose: &SharedPose) -> bool {
+    /// Whether `entity` shows a shared pose and is traced in that one.
+    fn traced_as_shown(&self, entity: Entity) -> bool {
         let Some(Ok(traced)) = self.rays.entries.get(&entity).map(|e| &e.state) else {
             return false;
         };
-        let shown =
-            matches!(traced.key, BlasKey::Posed { pose: shown, .. } if shown == pose.serial());
+        let BlasKey::Posed { pose, .. } = traced.key else {
+            return false;
+        };
         let id = self.rays.blases[&traced.key].id;
-        shown && (traced.slot).is_some_and(|slot| self.rays.instances[slot].geometry_id == id)
+        self.skins.instance(entity).and_then(|skin| skin.shared) == Some(pose)
+            && traced
+                .slot
+                .is_some_and(|slot| self.rays.instances[slot].geometry_id == id)
     }
 
     fn character(&mut self) -> Entity {
@@ -255,7 +259,7 @@ fn a_shared_pose_is_traced_in_the_frame_that_shows_it() {
         }
         stage.frames(1, 3);
         for entity in &crowd {
-            assert!(stage.traced_in(*entity, &shown), "step {step}");
+            assert!(stage.traced_as_shown(*entity), "step {step}");
         }
         // Their rows read the new pose's vertices.
         let vertex = stage.skins.instance(crowd[0]).unwrap().cache_vertex;
@@ -285,7 +289,7 @@ fn the_nearest_are_refit_first() {
     }
     stage.frame();
     stage.frames(3, 5);
-    assert!(stage.traced_in(near, &old));
+    assert!(stage.traced_as_shown(near));
 
     stage.settings.skinned_refit_triangles = 1;
     let poses: Vec<_> = (1..=5).map(|at| pose(at as f32)).collect();
@@ -295,21 +299,25 @@ fn the_nearest_are_refit_first() {
     }
     show_shared_pose(&mut stage.world, near, &poses[4]);
     stage.frames(1, 5);
-    assert!(stage.traced_in(near, &poses[4]));
+    assert!(stage.traced_as_shown(near));
     let built = |stage: &Stage| {
-        let shown = far.iter().zip(&poses);
-        shown
-            .filter(|(who, pose)| stage.traced_in(**who, pose))
-            .count()
+        let shown = far.iter().filter(|who| stage.traced_as_shown(**who));
+        shown.count()
     };
     assert_eq!(built(&stage), 0, "one a frame");
+    let (late, nearest) = stage.rays.late_poses();
+    assert_eq!(late, 4);
+    assert!(
+        nearest.is_some_and(|metres| (58.0..62.0).contains(&metres)),
+        "{nearest:?}"
+    );
 
     // One of the far goes on before its pose was built: that one is left out.
     let last = pose(9.0);
     show_shared_pose(&mut stage.world, far[3], &last);
     stage.frames(4, 5);
-    assert_eq!(built(&stage), 3);
-    assert!(stage.traced_in(far[3], &last));
+    assert_eq!(built(&stage), 4);
+    assert_eq!(stage.rays.late_poses(), (0, None));
 }
 
 /// What a crowd costs the thread that prepares a frame, where everyone moves

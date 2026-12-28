@@ -635,6 +635,9 @@ pub struct WorldRayScene {
     /// Characters traced in the pose before until the BLAS of the shared one
     /// they show is built.
     pose_waits: HashMap<Entity, PoseWait>,
+    /// Characters with a BLAS of their own that are traced in the pose before, and
+    /// how far the nearest is.
+    late_refits: (usize, f64),
     /// Traced meshes whose BLAS is not built yet.
     awaiting_blas: HashSet<Entity>,
     /// TLAS order: the mesh of each instance, its input and shadow mask.
@@ -798,6 +801,7 @@ impl WorldRayScene {
             placed: Vec::new(),
             waiting: HashSet::default(),
             pose_waits: HashMap::default(),
+            late_refits: (0, f64::INFINITY),
             awaiting_blas: HashSet::default(),
             slots: Vec::new(),
             instances: Vec::new(),
@@ -1103,6 +1107,12 @@ impl WorldRayScene {
         stats.add_named(
             helio_mesh_api::stats::RAY_INSTANCES_WAITING,
             self.awaiting_blas.len() as u64,
+        );
+        let (late, nearest) = self.late_poses();
+        stats.add_named(helio_mesh_api::stats::RAY_POSES_LATE, late as u64);
+        stats.add_named(
+            helio_mesh_api::stats::RAY_POSES_LATE_NEAREST_CM,
+            nearest.map_or(0, |metres| (metres * 100.0).ceil() as u64),
         );
         stats.add_named(
             helio_mesh_api::stats::RAY_PROGRAMS,
@@ -1758,6 +1768,19 @@ impl WorldRayScene {
             self.table_dirty = true;
         }
         true
+    }
+
+    /// Characters traced in an earlier pose than they show, and how far the
+    /// nearest is from the eye.
+    fn late_poses(&self) -> (usize, Option<f64>) {
+        let (refits, nearest) = self.late_refits;
+        let waits = self.pose_waits.keys().filter_map(|entity| {
+            let traced = self.entries.get(entity)?.state.as_ref().ok()?;
+            Some(traced.center.distance(self.eye))
+        });
+        let nearest = waits.fold(nearest, f64::min);
+        let late = refits + self.pose_waits.len();
+        (late, (late > 0).then_some(nearest))
     }
 
     fn traced_mut(&mut self, entity: Entity) -> Option<&mut Traced> {
@@ -2773,6 +2796,7 @@ impl WorldRayScene {
         encoder: &mut wgpu::CommandEncoder,
     ) {
         self.sweep_posed(skins);
+        self.late_refits = (0, f64::INFINITY);
         if self.skinned.is_empty() && self.posed_queue.is_empty() {
             return;
         }
@@ -2781,12 +2805,13 @@ impl WorldRayScene {
             return;
         };
         let eye = self.eye;
-        let mut due: Vec<(f64, BlasKey, SkinnedInstance)> = Vec::new();
+        let mut due: Vec<(f64, f64, BlasKey, SkinnedInstance)> = Vec::new();
         for (key, nearest) in self.posed_due(skins) {
             if let BlasKey::Posed { pose, .. } = &key
                 && let Some(skin) = skins.shared_pose(*pose)
             {
-                due.push((nearest / f64::from(1 + self.blases[&key].waited), key, skin));
+                let waited = f64::from(1 + self.blases[&key].waited);
+                due.push((nearest / waited, nearest, key, skin));
             }
         }
         for entity in &self.skinned {
@@ -2803,19 +2828,24 @@ impl WorldRayScene {
             if current || blas.state == BlasState::Failed {
                 continue;
             }
-            let priority = traced.center.distance(eye) / f64::from(1 + blas.waited);
-            due.push((priority, traced.key.clone(), skin));
+            let distance = traced.center.distance(eye);
+            let priority = distance / f64::from(1 + blas.waited);
+            due.push((priority, distance, traced.key.clone(), skin));
         }
         due.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut budget = self.settings.skinned_refit_triangles;
         let mut built_any = false;
         let mut batch = self.blas.batch(encoder);
-        for (_, key, skin) in due {
+        for (_, distance, key, skin) in due {
             let Some(blas) = self.blases.get_mut(&key) else {
                 continue;
             };
             if built_any && blas.triangles > budget {
                 blas.waited = blas.waited.saturating_add(1);
+                if matches!(key, BlasKey::Skinned { .. }) {
+                    let (late, nearest) = self.late_refits;
+                    self.late_refits = (late + 1, nearest.min(distance));
+                }
                 continue;
             }
             // A shared pose never changes, so its BLAS is compacted as a static
