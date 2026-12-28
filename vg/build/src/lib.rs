@@ -84,9 +84,9 @@ pub use skin::Skin;
 /// from being simplified.
 /// Revision 22 (21 was never merged) leaves out specks, such as closed leaf stalks, also
 /// from groups that simplified well enough, and measures a two-sided sheet as wide as one side.
-/// Revision 23 fills the clusters of loose pieces and sizes groups by what clusters share.
-/// Revision 24 goes on in volume cells where a mesh of loose pieces takes fewer of them.
-pub const COOK_REVISION: u32 = 24;
+/// Revision 24 (23 was never merged) fills the clusters of loose pieces.
+/// Revision 25 goes on in volume cells where a mesh of loose pieces takes fewer of them.
+pub const COOK_REVISION: u32 = 25;
 
 pub fn is_current_cook(header: &helio_vg_format::VgeoHeader) -> bool {
     header.asset.flags >> 16 == COOK_REVISION
