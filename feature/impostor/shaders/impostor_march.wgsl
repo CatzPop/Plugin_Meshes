@@ -196,16 +196,18 @@ fn impostor_spread_normal(axis: vec3<f32>, length_: f32, random: vec2<f32>) -> v
     return axis * cosine + (x * cos(phi) + y * sin(phi)) * sine;
 }
 
-// The surface at `t` of `frame`'s ray, read at `lod` with the normal drawn by
-// `xi.zw`, written into `found` as a hit.
+// The surface at `t` of `frame`'s ray, its colour and material read at `lod` and
+// its normal, the hit texel's at the level marched, drawn by `xi.zw`, written
+// into `found` as a hit.
 fn impostor_read_hit(frame: ImpostorFrame, t: f32, lod: f32, xi: vec4<f32>, found: ptr<function, ImpostorHit>) {
     let s = frame.start + frame.step * t;
     let uv = impostor_atlas_uv(frame.level, frame.cell, s.xy);
     // A blended read keeps inside the frame at its finer level.
     let at = impostor_atlas_uv(u32(floor(lod)), frame.cell, s.xy);
     let colour = impostor_colour_texel(at, lod);
-    let n = impostor_normal_texel(at, lod);
+    let n = impostor_normal_texel(uv, frame.level);
     let surface = impostor_surface_texel(at, impostor_surface_lod(lod));
+    let spread = impostor_spread_texel(uv, u32(impostor_surface_lod(f32(frame.level))));
     (*found).hit = true;
     (*found).outcome = IMPOSTOR_OUT_HIT;
     (*found).cell = frame.cell;
@@ -213,8 +215,8 @@ fn impostor_read_hit(frame: ImpostorFrame, t: f32, lod: f32, xi: vec4<f32>, foun
     (*found).t = t;
     (*found).albedo = colour.rgb * colour.rgb;
     (*found).occlusion = colour.a;
-    (*found).normal = impostor_spread_normal(impostor_oct_decode(IMPOSTOR_SPHERE, n), surface.r, xi.zw);
-    (*found).spread = surface.r;
+    (*found).normal = impostor_spread_normal(impostor_oct_decode(IMPOSTOR_SPHERE, n), spread, xi.zw);
+    (*found).spread = spread;
     (*found).roughness = surface.g;
     (*found).metallic = surface.b;
     (*found).transmission = surface.a;

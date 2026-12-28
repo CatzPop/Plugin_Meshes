@@ -177,6 +177,14 @@ pub static CLADE: Group = Group {
             0.0,
             "Turns the leaves' shading toward the shape of the whole crown as a near tree gets small on screen, so it looks more like its distant stand-in. 0: off",
         ))),
+        advanced(live(number(
+            "lift_baked_shade",
+            "Lighten Baked Shade",
+            DETAIL,
+            (0.0, 1.0, 0.05),
+            0.0,
+            "Near trees have the shade their own leaves and branches cast on the sky's light baked in, as their distant stand-ins do. Meshes have none, so near trees can look darker than the same mesh. 0: as baked. Higher lightens near trees toward the mesh and away from the stand-in; 1: no baked shade",
+        ))),
         advanced(live(toggle(
             "broad_transmission",
             "Crown Light Through",
@@ -199,6 +207,13 @@ pub static CLADE: Group = Group {
             (0.0, 8.0, 1.0),
             0.0,
             "For looking at one level of detail: 1 draws every piece at its finest, 8 at its coarsest, whatever its size on screen. Can be very slow. 0: chosen by Shape Error",
+        ))),
+        advanced(live(toggle(
+            "dotted_leaf_edges",
+            "Dotted Leaf Edges",
+            DETAIL,
+            false,
+            "Cut the leaves of near trees with a fine dot pattern instead of a hard edge, as full meshes can. Leaves keep their coverage as they get small on screen, which the upscaler or anti-aliasing has to smooth. Off: the material's hard edge",
         ))),
         advanced(live(toggle(
             "temporal",
@@ -224,6 +239,12 @@ pub struct CladeSettings {
     pub dither: f32,
     /// Far shading of near plants (`helio_vg_format::crown`).
     pub crown: Crown,
+    /// The share of the baked shade lifted from near plants
+    /// ([`helio_vg_format::composed::shade_lift_flags`]); 0 as baked.
+    pub shade_lift: f32,
+    /// Leaf cut-outs are tested against a hashed threshold
+    /// ([`helio_vg_format::composed::HASHED_CUT_OUT`]).
+    pub dotted_leaf_edges: bool,
     /// [`helio_vg_format::composed::ComposedHeader::forced_level`]: 0 none, else the level + 1.
     pub force_level: u32,
     /// What the cull tests of composed plants and their pieces.
@@ -259,6 +280,8 @@ impl CladeSettings {
                 broad_transmission: settings.bool("broad_transmission"),
                 start_px: n("crown_starts_under"),
             },
+            shade_lift: n("lift_baked_shade"),
+            dotted_leaf_edges: settings.bool("dotted_leaf_edges"),
             force_level: settings.number("force_level").round().clamp(0.0, 8.0) as u32,
             cull: match settings.text("cull") {
                 "frustum" => VgCullScope::Frustum,
@@ -309,6 +332,14 @@ mod tests {
         assert_eq!(now.cull, VgCullScope::Full);
         assert!(!now.mesh_objects, "mesh objects draw their mesh by default");
         assert_eq!(now.crown.flags(), 0, "crown shading is off by default");
+        assert_eq!(
+            now.shade_lift, 0.0,
+            "near plants keep their baked shade by default"
+        );
+        assert!(
+            !now.dotted_leaf_edges,
+            "cut-outs keep the material's threshold by default"
+        );
     }
 
     /// The host reads them every frame: none rebuilds the renderer, and each reaches the values.

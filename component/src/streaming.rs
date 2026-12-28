@@ -23,6 +23,17 @@ pub fn static_mesh_reach(component: &dyn Any) -> Option<f32> {
     radius(&bounds_of(Path::new(&file), LOOKED_AT)?)
 }
 
+/// The material slots a level's mesh has once its file is loaded: a level need
+/// not list them, and the file may have changed since it was saved.
+pub fn static_mesh_as_loaded(now: &dyn Any, authored: &mut dyn Any) {
+    if let (Some(now), Some(authored)) = (
+        now.downcast_ref::<StaticMeshComponent>(),
+        authored.downcast_mut::<StaticMeshComponent>(),
+    ) {
+        authored.take_slots_as_loaded(now);
+    }
+}
+
 fn radius(bounds: &MeshLocalBounds) -> Option<f32> {
     let furthest = |axis: usize| bounds.min[axis].abs().max(bounds.max[axis].abs());
     (!bounds.is_empty).then(|| glam::Vec3::from([0, 1, 2].map(furthest)).length())

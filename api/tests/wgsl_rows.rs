@@ -264,6 +264,7 @@ fn the_draw_rows_match_the_rust() {
         ("INSTANCE_FLAG_GROUND_CONFORM", INSTANCE_FLAG_GROUND_CONFORM),
         ("INSTANCE_FLAG_IMPOSTOR_ALONE", INSTANCE_FLAG_IMPOSTOR_ALONE),
         ("INSTANCE_FLAG_NO_DECALS", INSTANCE_FLAG_NO_DECALS),
+        ("INSTANCE_FLAG_PORTAL_CLASSIC", INSTANCE_FLAG_PORTAL_CLASSIC),
         ("INSTANCE_FLAG_CUT_AWAY", INSTANCE_FLAG_CUT_AWAY),
         (
             "INSTANCE_FLAG_CLASSIC_SUPPRESSED",
@@ -444,4 +445,8 @@ fn the_traced_grid_rows_match_the_rust() {
         TRACED_DISPATCH_WORDS
     );
     assert_eq!(constant(&m, "MESH_TRACED_SLOTS"), TRACED_SLOTS);
+    assert_eq!(
+        constant(&m, "REPRESENTATION_PORTAL_CLASSIC"),
+        REPRESENTATION_PORTAL_CLASSIC
+    );
 }

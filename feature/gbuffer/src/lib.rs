@@ -164,9 +164,10 @@ pub struct GBufferPass {
 pub const GBUFFER_PROGRAM: &str = include_str!("../shaders/gbuffer.wgsl");
 /// The snippets [`GBUFFER_PROGRAM`] composes with: the meshes' draw rows and
 /// skin cache, and the frame's G-buffer output.
-pub const GBUFFER_PROGRAM_SNIPPETS: [helio_core::shader::ShaderSnippet; 10] = [
+pub const GBUFFER_PROGRAM_SNIPPETS: [helio_core::shader::ShaderSnippet; 11] = [
     helio_frame_api::gbuffer::MOTION_SNIPPET,
     helio_mesh_api::DRAW_ROWS_SNIPPET,
+    helio_mesh_api::HASHED_ALPHA_SNIPPET,
     helio_mesh_api::IMPOSTOR_MEAN_SNIPPET,
     helio_mesh_api::REPRESENTATION_SNIPPET,
     helio_mesh_api::REPRESENTATION_DEBUG_SNIPPET,
@@ -539,6 +540,14 @@ impl RenderPass for GBufferPass {
         self.pipelines.settled(wait)
     }
 
+    /// A material variant compiles off the frame: the frame that draws with it
+    /// has to come even where nothing else changes.
+    fn needs_frame(&self) -> bool {
+        self.pipelines
+            .compiles()
+            .any(|compile| compile.is_pending())
+    }
+
     fn name(&self) -> &'static str {
         match (self.role, self.occurrences.is_some()) {
             (helio_mats::ProgramRole::Shading, false) if self.classic.is_some() => {
@@ -758,16 +767,23 @@ impl RenderPass for GBufferPass {
             // the portal chains (with the chains' group).
             let (instances_buffer, compacted_indices, indirect, segments, occurrence_group) =
                 if let Some(list) = source {
+                    // The feedback draws this run's part of the source's instances.
+                    let indirect = self
+                        .io
+                        .classic_feedback
+                        .and_then(|port| ctx.try_value(port))
+                        .and_then(|draws| draws.sliced(&list.indirect))
+                        .unwrap_or_else(|| list.indirect.clone());
                     let segments = helio_mesh_api::DrawSegments {
-                        indirect: list.indirect.clone(),
+                        indirect: indirect.clone(),
                         counts: None,
                         segments: list.segments.clone(),
-                        table: list.indirect.clone(),
+                        table: indirect.clone(),
                     };
                     (
                         list.instances.clone(),
                         list.visible.clone(),
-                        list.indirect.clone(),
+                        indirect,
                         segments,
                         None,
                     )

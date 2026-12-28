@@ -188,8 +188,12 @@ pub fn make_all(
     target: wgpu::TextureFormat,
 ) -> std::result::Result<(), String> {
     try_make(device, GridBuilder::new)?;
-    try_make(device, TraceKit::new)?;
-    try_make(device, CoarseSunBuilder::new)?;
+    for once in [false, true] {
+        try_make(device, |device| TraceKit::new(device, once))?;
+        try_make(device, |device| {
+            CoarseSunBuilder::with_coverage_once(device, once)
+        })?;
+    }
     try_make(device, |device| DebugKit::new(device, target))?;
     Ok(())
 }
@@ -341,6 +345,7 @@ fn compute(
     module: &wgpu::ShaderModule,
     layouts: &[&wgpu::BindGroupLayout],
     entry: &'static str,
+    constants: &[(&str, f64)],
 ) -> wgpu::ComputePipeline {
     let layouts: Vec<_> = layouts.iter().map(|l| Some(*l)).collect();
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -355,10 +360,19 @@ fn compute(
             layout: Some(&pipeline_layout),
             module,
             entry_point: Some(entry),
-            compilation_options: Default::default(),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants,
+                ..Default::default()
+            },
             cache: None,
         },
     )
+}
+
+/// The pipeline constants of a module with `traced_core.wgsl`
+/// (`impostors.traced_coverage_once`).
+fn march_constants(coverage_once: bool) -> [(&'static str, f64); 1] {
+    [("TRACED_ONCE", f64::from(u8::from(coverage_once)))]
 }
 
 /// Group 0 of `traced_core.wgsl`: the grid, the instances it names and the
@@ -632,7 +646,7 @@ impl GridBuilder {
             &traced_snippets(),
         );
         let pipelines = ["decide", "clear", "gather", "allot", "fill"]
-            .map(|entry| compute(device, &module, &[&layout], entry));
+            .map(|entry| compute(device, &module, &[&layout], entry, &[]));
         let storage = wgpu::BufferUsages::STORAGE;
         Self {
             layout,
@@ -896,6 +910,11 @@ impl RenderPass for TraceGridPass {
                 ports.publish_buffer(port, buffer);
             }
         }
+    }
+
+    /// Its programs are made off the frame.
+    fn needs_frame(&self) -> bool {
+        self.builder.compiling()
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
@@ -1166,7 +1185,7 @@ struct TraceKit {
 }
 
 impl TraceKit {
-    fn new(device: &wgpu::Device) -> Self {
+    fn new(device: &wgpu::Device, coverage_once: bool) -> Self {
         use Bind::{Depth, Float, FloatArray, Read, Storage, StorageArray, Uint, Uniform, Write};
         let core_layout = core_layout(device);
         let screen_layout = layout(
@@ -1206,14 +1225,20 @@ impl TraceKit {
         let source = screen_source();
         let module =
             helio_core::shader::module_with(device, "Impostor Trace", source.as_str(), &snippets);
-        let trace = compute(device, &module, &[&core_layout, &screen_layout], "trace");
+        let trace = compute(
+            device,
+            &module,
+            &[&core_layout, &screen_layout],
+            "trace",
+            &march_constants(coverage_once),
+        );
         let module = helio_core::shader::module_with(
             device,
             "Impostor Trace Resolve",
             resolve_source(),
             &snippets,
         );
-        let resolve = compute(device, &module, &[&resolve_layout], "resolve");
+        let resolve = compute(device, &module, &[&resolve_layout], "resolve", &[]);
         let uniform = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
         Self {
             core_layout,
@@ -1282,6 +1307,8 @@ pub struct TracePass {
     published: bool,
     /// The tracer of a capture's graph ([`Self::for_capture`]).
     capture: bool,
+    /// One coverage decision a crown (`impostors.traced_coverage_once`).
+    coverage_once: bool,
 }
 
 impl TracePass {
@@ -1301,6 +1328,7 @@ impl TracePass {
             decls,
             ports,
             capture: false,
+            coverage_once: false,
             runtime,
             traced,
             kit: Lazy::new(),
@@ -1311,6 +1339,13 @@ impl TracePass {
             shown: None,
             published: false,
         }
+    }
+
+    /// Whether a ray takes a crown's coverage once
+    /// (`impostors.traced_coverage_once`).
+    pub fn coverage_once(mut self, once: bool) -> Self {
+        self.coverage_once = once;
+        self
     }
 }
 
@@ -1344,6 +1379,11 @@ impl RenderPass for TracePass {
         }
     }
 
+    /// Its programs are made off the frame.
+    fn needs_frame(&self) -> bool {
+        self.kit.compiling()
+    }
+
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         self.published = false;
         self.shown = None;
@@ -1351,11 +1391,12 @@ impl RenderPass for TracePass {
         let traced = self.traced.clone();
         traced.set_available(false);
         let device = ctx.device;
+        let once = self.coverage_once;
         let Some(kit) = self.kit.poll(
             device,
             "Compile traced shadow tracer",
             WITHOUT,
-            TraceKit::new,
+            move |device| TraceKit::new(device, once),
         ) else {
             if self.kit.failed() {
                 if let Some(stats) = ctx.stats() {
@@ -1779,6 +1820,11 @@ impl RenderPass for TraceDebugPass {
 
     fn debug_view_category(&self, _debug_mode: u32) -> &'static str {
         helio_mesh_api::IMPOSTOR_DEBUG_CATEGORY
+    }
+
+    /// Its programs are made off the frame.
+    fn needs_frame(&self) -> bool {
+        self.kit.compiling()
     }
 
     fn prepare(&mut self, ctx: &helio_core::PrepareContext) -> HelioResult<()> {
