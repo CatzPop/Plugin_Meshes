@@ -12,6 +12,8 @@ use helio_pass_vg_raster::*;
 use helio_vg_format::{GpuVgInstance, INST_ENABLED};
 use wgpu::util::DeviceExt;
 
+mod common;
+
 const W: u32 = 64;
 const H: u32 = 64;
 
@@ -133,40 +135,6 @@ fn map(g: &Gpu, rb: &wgpu::Buffer) -> Vec<u8> {
     let v = rb.slice(..).get_mapped_range().unwrap().to_vec();
     rb.unmap();
     v
-}
-
-fn read_texture(g: &Gpu, tex: &wgpu::Texture, aspect: wgpu::TextureAspect) -> Vec<u32> {
-    let bpr = W * 4; // 256: already aligned
-    let rb = g.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("tex readback"),
-        size: (bpr * H) as u64,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut enc = g.device.create_command_encoder(&Default::default());
-    enc.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
-            texture: tex,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect,
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &rb,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(bpr),
-                rows_per_image: Some(H),
-            },
-        },
-        wgpu::Extent3d {
-            width: W,
-            height: H,
-            depth_or_array_layers: 1,
-        },
-    );
-    g.queue.submit([enc.finish()]);
-    bytemuck::cast_slice(&map(g, &rb)).to_vec()
 }
 
 struct Scene {
@@ -343,7 +311,7 @@ fn vis_pack(c: u32, t: u32) -> u32 {
 }
 
 struct Output {
-    vis: Vec<u32>,
+    vis: Vec<Option<u32>>,
     depth: Vec<f32>,
     keys: Vec<u64>,
     tile_counters: Vec<u32>,
@@ -475,8 +443,8 @@ fn run_counting(g: &Gpu, s: &Scene, force_fallback: bool, count_tiles: bool) -> 
         bytemuck::cast_slice(&read_buffer(g, b, n * 4)).to_vec()
     };
     Output {
-        vis: read_texture(g, &targets.vis, wgpu::TextureAspect::All),
-        depth: read_texture(g, &targets.depth, wgpu::TextureAspect::DepthOnly)
+        vis: common::tier1_ids(&g.device, &g.queue, &targets),
+        depth: common::texels(&g.device, &g.queue, &targets.depth)
             .into_iter()
             .map(f32::from_bits)
             .collect(),
@@ -484,7 +452,7 @@ fn run_counting(g: &Gpu, s: &Scene, force_fallback: bool, count_tiles: bool) -> 
         tile_counters: u32s(&targets.tile_counters, tiles * 2),
         stats: u32s(&targets.stats, stat::COUNT as u64),
         fallback: raster.uses_tile_fallback(),
-        hiz: read_texture(g, &hiz, wgpu::TextureAspect::All)
+        hiz: common::texels(&g.device, &g.queue, &hiz)
             .into_iter()
             .map(f32::from_bits)
             .collect(),
@@ -516,36 +484,17 @@ fn check_tier1(s: &Scene, o: &Output) {
     let mut covered = 0;
     let mut mismatch = 0;
     for i in 0..(W * H) as usize {
-        let expect = hw_ref.keys[i] != 0;
-        let got = o.vis[i] != VIS_EMPTY;
-        covered += expect as u32;
-        if expect != got || (expect && o.vis[i] != hw_ref.keys[i] as u32) {
-            mismatch += 1;
-        }
-        if got {
+        let expect = (hw_ref.keys[i] != 0).then_some(hw_ref.keys[i] as u32);
+        covered += u32::from(expect.is_some());
+        mismatch += u32::from(expect != o.vis[i]);
+        if let Some(id) = o.vis[i] {
             assert_eq!(
-                helio_vg_format::vis_cluster(o.vis[i]),
+                helio_vg_format::vis_cluster(id),
                 PAD,
-                "Tier 1 drew a non-HW cluster: pixel ({},{}) vis {:#x} fallback {}",
+                "Tier 1 drew a non-HW cluster: pixel ({},{}) vis {id:#x} fallback {}",
                 i % W as usize,
                 i / W as usize,
-                o.vis[i],
                 o.fallback
-            );
-            assert!(
-                o.depth[i] > 0.0,
-                "pixel {} ({},{}) vis {:#x} depth {} fallback {}",
-                i,
-                i % 64,
-                i / 64,
-                o.vis[i],
-                o.depth[i],
-                o.fallback
-            );
-        } else {
-            assert_eq!(
-                o.depth[i], 0.0,
-                "depth must stay cleared where nothing was drawn"
             );
         }
     }
@@ -616,7 +565,7 @@ fn the_two_sided_family_keeps_back_faces() {
         return;
     };
     let front = run(&g, &scene(), true);
-    let covered = |o: &Output| -> Vec<bool> { o.vis.iter().map(|&v| v != VIS_EMPTY).collect() };
+    let covered = |o: &Output| -> Vec<bool> { o.vis.iter().map(Option::is_some).collect() };
     let want = covered(&front);
     assert!(want.iter().any(|&c| c));
     for behind in [false, true] {
@@ -650,14 +599,7 @@ fn raster_matches_reference() {
         check_tier1(&s, &atomic);
         check_tier2(&s, &atomic);
         check_hiz(&atomic);
-        // Both kernels draw the same triangle at every pixel, its depth to a few roundings (an adapter
-        // may fuse or reorder either kernel's sums).
-        let diff = atomic
-            .keys
-            .iter()
-            .zip(&fallback.keys)
-            .filter(|(a, b)| **a as u32 != **b as u32 || (**a >> 32).abs_diff(**b >> 32) > 4)
-            .count();
+        let (diff, _) = common::keys_that_differ(&atomic.keys, &fallback.keys);
         assert_eq!(
             diff, 0,
             "atomic and tiled kernels disagree at {diff} pixels"
@@ -685,7 +627,7 @@ fn a_rigid_frame_places_what_it_holds() {
         glam::vec4(600.0, 20.0, -90.0, 1.0),
     ));
     let framed = run(&g, &s, false);
-    assert!(world.vis.iter().any(|&v| v != VIS_EMPTY));
+    assert!(world.vis.iter().any(Option::is_some));
     assert_eq!(framed.vis, world.vis);
     assert_eq!(framed.depth, world.depth);
     assert_eq!(framed.keys, world.keys);

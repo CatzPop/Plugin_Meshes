@@ -16,6 +16,8 @@ use helio_vg_format::{
 };
 use wgpu::util::DeviceExt;
 
+mod common;
+
 const W: u32 = 64;
 const H: u32 = 64;
 /// `MP_KIND_FOLIAGE` of the part rules: thinned by `min_part_px`.
@@ -113,47 +115,6 @@ fn buffer_init<T: bytemuck::Pod>(
         })
 }
 
-fn read_vis(g: &Gpu, tex: &wgpu::Texture) -> Vec<u32> {
-    let bpr = W * 4;
-    let rb = g.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("vis readback"),
-        size: (bpr * H) as u64,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut enc = g.device.create_command_encoder(&Default::default());
-    enc.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
-            texture: tex,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &rb,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(bpr),
-                rows_per_image: Some(H),
-            },
-        },
-        wgpu::Extent3d {
-            width: W,
-            height: H,
-            depth_or_array_layers: 1,
-        },
-    );
-    g.queue.submit([enc.finish()]);
-    let (tx, rx) = std::sync::mpsc::channel();
-    rb.slice(..)
-        .map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-    g.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    rx.recv().unwrap().unwrap();
-    let v = rb.slice(..).get_mapped_range().unwrap().to_vec();
-    rb.unmap();
-    bytemuck::cast_slice(&v).to_vec()
-}
-
 /// The software raster's 64-bit keys (`VgTargets::sw_keys`): the visibility id in the low word, 0
 /// where it drew nothing. The software raster writes these, not the visibility target.
 fn read_keys(g: &Gpu, keys: &wgpu::Buffer) -> Vec<u64> {
@@ -209,7 +170,7 @@ impl Setup {
 
 struct Drawn {
     /// The hardware raster's visibility ids.
-    vis: Vec<u32>,
+    vis: Vec<Option<u32>>,
     /// The software raster's keys.
     keys: Vec<u64>,
     stats: Vec<u32>,
@@ -221,14 +182,9 @@ impl Drawn {
         let mut out = [0u32; 4];
         for (i, (&hw, &key)) in self.vis.iter().zip(&self.keys).enumerate() {
             // The hardware raster's id, else the software raster's (the clusters do not overlap).
-            let v = if hw != VIS_EMPTY || key == 0 {
-                hw
-            } else {
-                key as u32
-            };
-            if v == VIS_EMPTY {
+            let Some(v) = hw.or((key != 0).then_some(key as u32)) else {
                 continue;
-            }
+            };
             let right = (i as u32 % W) >= W / 2;
             let cluster = helio_vg_format::vis_cluster(v);
             out[cluster as usize * 2 + usize::from(right)] += 1;
@@ -403,7 +359,7 @@ fn draw(g: &Gpu, setup: Setup) -> Drawn {
     raster.encode(&g.device, &g.queue, &mut enc, &mut targets, &inputs);
     g.queue.submit([enc.finish()]);
     Drawn {
-        vis: read_vis(g, &targets.vis),
+        vis: common::tier1_ids(&g.device, &g.queue, &targets),
         keys: read_keys(g, &targets.sw_keys),
         stats: read_stats(g, &targets.stats),
     }
@@ -457,7 +413,7 @@ fn a_thinned_part_draws_nothing_and_its_cluster_neighbour_still_draws() {
 }
 
 /// The software kernel that holds a cluster places each part once, in workgroup memory; the tiled
-/// kernel places every vertex by itself. Both write the same key at every pixel, whether a part
+/// kernel places every vertex by itself. Both draw the same triangle at every pixel, whether a part
 /// survives or is thinned out, and so does a part whose byte has no placement slot.
 #[test]
 fn parts_placed_once_draw_what_parts_placed_per_vertex_draw() {
@@ -479,15 +435,10 @@ fn parts_placed_once_draw_what_parts_placed_per_vertex_draw() {
             once.keys.iter().any(|&k| k != 0),
             "the software cluster draws (kind {kind1})"
         );
-        let differ = once
-            .keys
-            .iter()
-            .zip(&per_vertex.keys)
-            .filter(|(a, b)| a != b)
-            .count();
+        let (differ, roundings) = common::keys_that_differ(&once.keys, &per_vertex.keys);
         assert_eq!(
             differ, 0,
-            "kind {kind1}: {differ} pixels differ between the two kernels"
+            "kind {kind1}: {differ} pixels differ between the two kernels, depths by up to {roundings} roundings"
         );
         assert_eq!(
             once.vis, per_vertex.vis,

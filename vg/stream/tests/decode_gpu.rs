@@ -338,7 +338,13 @@ fn shared_gpu_decode_matches_the_builders_cpu_decoder_for_every_vertex() {
         for a in 0..3 {
             assert!(
                 (got_attr[i][a] - exp_attr[i][a]).abs() < 1e-6,
-                "normal {i}.{a}"
+                "normal {i}.{a}: {} vs {}, {} of {} differ",
+                got_attr[i][a],
+                exp_attr[i][a],
+                (0..exp_attr.len() * 3)
+                    .filter(|k| (got_attr[k / 3][k % 3] - exp_attr[k / 3][k % 3]).abs() >= 1e-6)
+                    .count(),
+                exp_attr.len() * 3
             );
         }
         assert!(
