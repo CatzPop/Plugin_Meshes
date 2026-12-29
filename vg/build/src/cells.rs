@@ -276,14 +276,14 @@ pub(crate) fn cells_of(source: &Source, refs: &[u32], size: f32) -> Vec<Cell> {
                         of: (t, w),
                     });
                     cell.seen[axis] |= 1 << (x.rem_euclid(POINTS) * POINTS + y.rem_euclid(POINTS));
-                    for k in 0..3 {
-                        cell.sum[k] += f64::from(on[k]);
+                    for (sum, on) in cell.sum.iter_mut().zip(on) {
+                        *sum += f64::from(on);
                     }
                     cell.points += 1;
                     cell.facing = add(cell.facing, facing);
                     // Each point so far is as likely to be the one.
                     let pick = hash([cube[0] as u32, cube[1] as u32, cube[2] as u32, cell.points]);
-                    if pick % cell.points == 0 {
+                    if pick.is_multiple_of(cell.points) {
                         cell.of = (t, w);
                     }
                 }
