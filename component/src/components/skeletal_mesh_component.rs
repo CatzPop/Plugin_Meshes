@@ -48,9 +48,15 @@ mod clusters;
 pub(crate) use clusters::Clusters;
 pub use skeletal_assets::skmesh::CLUSTERS_EXTENSION;
 mod geometry;
+#[cfg(feature = "gpu")]
+pub(crate) use geometry::ask_for_levels;
+#[cfg(all(test, feature = "gpu"))]
+pub(crate) use geometry::tests::mesh as mesh_of_levels;
 pub use geometry::{SkinnedLevels, choose_skinned_levels};
 mod rest_pose;
 mod seen;
+#[cfg(feature = "gpu")]
+pub(crate) use seen::now;
 mod shared_pose;
 pub use rest_pose::skeleton_file_changed;
 pub use shared_pose::{
@@ -288,9 +294,16 @@ impl SkeletalMeshComponent {
     }
 
     /// A renderer has it `span` of its view's height large, or would were it
-    /// `in_view`.
-    pub fn drawn_as(&self, span: f32, in_view: bool) {
+    /// `in_view`. Whether that asks for another level of detail than it shows.
+    pub fn drawn_as(&self, span: f32, in_view: bool) -> bool {
         self.seen.note(span, in_view);
+        self.level_due().is_some()
+    }
+
+    /// As if no renderer had drawn it yet.
+    #[cfg(test)]
+    pub(crate) fn seen_forgotten(&self) {
+        self.seen.forget();
     }
 
     /// How much of the view's height its renderers last had it span, less for

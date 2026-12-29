@@ -356,6 +356,17 @@ fn transparent_behind(uv: vec2<f32>, surface_depth: f32, exit: vec3<f32>, dir: v
     return out;
 }
 
+// The ray that crosses thin glass, straight on along the view: what is behind
+// is what the surface's own pixel shows, at its depth sample, so there is
+// nothing to march for.
+fn transparent_straight_behind(uv: vec2<f32>, surface_depth: f32, dir: vec3<f32>) -> Behind {
+    let seen = transparent_depth_at(uv);
+    if helio_is_sky(seen) { return Behind(uv, 1.0e6, 1.0e6, 0.0, dir); }
+    let behind = helio_world_from_depth(cameras[0].view_proj_inv, uv, seen);
+    let surface = helio_world_from_depth(cameras[0].view_proj_inv, uv, surface_depth);
+    return Behind(uv, length(behind - surface), helio_view_depth(cameras[0].proj, seen), 0.0, dir);
+}
+
 // How far light crosses a glass body entering at this front face (x: the
 // distance to the nearest back face behind it, metres) and which back-face
 // layer that face is in (y: 0 the first, 1 the second). x is -1 where no back
@@ -523,6 +534,7 @@ fn fs_main(input: VertexOutput) -> TransparentOutput {
         // out (a sphere's chord: the exit normal the entry normal mirrored
         // about the ray).
         var dir = -V;
+        var straight = true;
         var exit = input.world_position;
         var path = 0.0;
         if thickness > 0.0 {
@@ -545,7 +557,8 @@ fn fs_main(input: VertexOutput) -> TransparentOutput {
             dir = select(reflect(inside, -n_exit), out_dir, dot(out_dir, out_dir) > 0.5);
             // Behind both back-face layers: a hollow body's far wall, a wall
             // (straight through), not a body.
-            if measured.x < -1.5 && measured.x > -2.5 { dir = -V; }
+            straight = measured.x < -1.5 && measured.x > -2.5;
+            if straight { dir = -V; }
         }
         // The colour tints the light that crosses the body once. A body with a
         // volume is its front faces: the whole colour there. Thin glass is
@@ -557,7 +570,12 @@ fn fs_main(input: VertexOutput) -> TransparentOutput {
         through = transmits * (vec3<f32>(1.0) - lobe) * clamp(tint, vec3<f32>(0.0), vec3<f32>(1.0));
 
         if globals.refraction != 0u {
-            let behind = transparent_behind(surface_uv, input.clip_position.z, exit, dir);
+            var behind: Behind;
+            if straight {
+                behind = transparent_straight_behind(surface_uv, input.clip_position.z, dir);
+            } else {
+                behind = transparent_behind(surface_uv, input.clip_position.z, exit, dir);
+            }
             // A rough surface blurs what it lets through: its lobe's width
             // (about alpha times the index's bending, twice for a wall's two
             // faces) over the distance to what is behind, in pixels where

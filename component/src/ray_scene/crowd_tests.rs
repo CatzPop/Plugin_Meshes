@@ -6,6 +6,7 @@
 use glam::{Mat4, Vec3};
 use helio_component::skinning::SharedPose;
 use helio_mesh_api::{PackedVertex, SkinVertex};
+use pulsar_scene_model::Transform;
 use pulsar_scenedb::gpu::{EngineGpuContext, RegionClassConfig, SceneGpuConfig};
 
 use super::*;
@@ -157,10 +158,11 @@ impl Stage {
             DVec3::ZERO,
             DVec3::ZERO,
             self.settings,
-            &self.skins,
+            &mut self.skins,
             &skinned,
             &mut encoder,
         );
+        self.rays.upload();
         self.rays.record(&mut encoder, &self.stats);
         self.queue.submit([encoder.finish()]);
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
@@ -372,7 +374,8 @@ fn a_ray_knows_that_a_character_is_drawn_as_clusters() {
 
     let small = |stage: &mut Stage| {
         let mesh = stage.world.get::<SkeletalMeshComponent>(who).unwrap();
-        mesh.drawn_as(0.1, true);
+        assert!(mesh.drawn_as(0.1, true), "another level is due");
+        crate::components::ask_for_levels(&stage.world, vec![who]);
         crate::components::choose_skinned_levels(&mut stage.world);
     };
     small(&mut stage);
@@ -437,12 +440,13 @@ fn what_a_crowd_costs_to_prepare() {
             DVec3::ZERO,
             DVec3::ZERO,
             RayTracingSettings::default(),
-            &stage.skins,
+            &mut stage.skins,
             &skinned,
             &mut encoder,
         );
         time(1, from);
         let from = Instant::now();
+        stage.rays.upload();
         stage.rays.record(&mut encoder, &stage.stats);
         time(2, from);
         stage.queue.submit([encoder.finish()]);
