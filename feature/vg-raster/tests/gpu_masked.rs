@@ -26,6 +26,11 @@ struct Gpu {
 }
 
 fn gpu() -> Option<Gpu> {
+    gpu_with(wgpu::Features::empty())
+}
+
+/// A device that has `more`, where the adapter does.
+fn gpu_with(more: wgpu::Features) -> Option<Gpu> {
     let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
@@ -41,6 +46,7 @@ fn gpu() -> Option<Gpu> {
     }
     let opt = optional_features() & adapter.features();
     let mut features = want
+        | (more & adapter.features())
         | if supports_int64_atomics(opt) {
             opt
         } else {
@@ -294,9 +300,16 @@ fn scene(flip: bool) -> Scene {
 }
 
 fn scene_with(pool: PagePool) -> Scene {
+    Scene {
+        camera: camera_of(std::f32::consts::FRAC_PI_2),
+        built: pool.build(),
+    }
+}
+
+fn camera_of(fov: f32) -> GpuCameraUniforms {
     let view = Mat4::IDENTITY;
-    let proj = helio_core::depth::perspective(std::f32::consts::FRAC_PI_2, 1.0, 0.1);
-    let camera = GpuCameraUniforms::new(
+    let proj = helio_core::depth::perspective(fov, 1.0, 0.1);
+    GpuCameraUniforms::new(
         view,
         proj,
         Vec3::ZERO,
@@ -305,11 +318,7 @@ fn scene_with(pool: PagePool) -> Scene {
         0,
         [0.0, 0.0],
         proj * view,
-    );
-    Scene {
-        camera,
-        built: pool.build(),
-    }
+    )
 }
 
 /// Expected alpha-kept mask per pixel (`Some`), or `None` for pixels too close
@@ -558,7 +567,8 @@ fn hardware_masked_two_sided_keeps_back_faces_and_single_sided_drops_them() {
     );
 }
 
-/// What a depth map holds of `s`: 1 where nothing is.
+/// What a depth map holds of `s`: 1 where nothing is. Where one draw serves several views, `s` is
+/// seen by the second of them, whose tile is the whole map.
 fn depth_map(
     g: &Gpu,
     raster: &helio_pass_vg_raster::depth::VgDepthRaster,
@@ -587,9 +597,15 @@ fn depth_map(
     let st = wgpu::BufferUsages::STORAGE;
     let mut pages = s.built.bytes.clone();
     pages.resize(pages.len().next_multiple_of(16) + 16, 0);
+    let seen_by = usize::from(raster.views() > 1);
+    let mut cameras = [camera_of(0.3), s.camera];
+    cameras[seen_by] = s.camera;
+    let mut tiles =
+        [VgDepthTile::default(); TILES_BYTES as usize / std::mem::size_of::<VgDepthTile>()];
+    tiles[seen_by] = VgDepthTile::new([0, 0, W], [W, H]);
     let inst = GpuVgInstance {
         asset_slot: 0,
-        flags: INST_ENABLED,
+        flags: INST_ENABLED | (seen_by as u32) << helio_vg_format::INST_VIEW_SHIFT,
         lod_error_scale: 1.0,
         object_row: 0,
     };
@@ -600,7 +616,7 @@ fn depth_map(
     let at = helio_pass_vg_cull::hw_draw_args_offset(0, bin) as usize / 4;
     let mut state = vec![0u32; at + 4 + 64];
     state[at..at + 4].copy_from_slice(&[384, 1, 0, 0]);
-    let camera = buffer_init(g, "camera", &[s.camera], st);
+    let camera = buffer_init(g, "camera", &cameras, st);
     let pages = buffer_init(g, "pages", &pages, st);
     let quant = buffer_init(g, "quant", &[s.built.quant], st);
     let visible = buffer_init(g, "visible", &s.built.visible, st);
@@ -618,12 +634,7 @@ fn depth_map(
         &state,
         wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::VERTEX,
     );
-    let tiles = buffer_init(
-        g,
-        "tiles",
-        &[VgDepthTile::default(); TILES_BYTES as usize / std::mem::size_of::<VgDepthTile>()],
-        wgpu::BufferUsages::UNIFORM,
-    );
+    let tiles = buffer_init(g, "tiles", &tiles, wgpu::BufferUsages::UNIFORM);
     let view_refs: Vec<&wgpu::TextureView> = alpha.views.iter().collect();
     let groups = raster.groups(
         &g.device,
@@ -683,21 +694,23 @@ fn depth_map(
 #[test]
 fn a_depth_map_holds_the_cut_out_from_both_sides() {
     let _lock = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
-    let Some(g) = gpu() else { return };
-    let raster = helio_pass_vg_raster::depth::VgDepthRaster::new(&g.device);
-    for (flip, double_sided) in [(false, true), (false, false), (true, true), (true, false)] {
-        let depths = depth_map(
-            &g,
-            &raster,
-            &scene(flip),
-            &alpha_resources(&g, double_sided),
-        );
-        check(
-            &format!("depth map, flipped {flip}, two-sided {double_sided}"),
-            |x, y| depths[(y * W + x) as usize] != 1.0,
-            false,
-            false,
-        );
+    for more in [wgpu::Features::empty(), wgpu::Features::CLIP_DISTANCES] {
+        let Some(g) = gpu_with(more) else { return };
+        let raster = helio_pass_vg_raster::depth::VgDepthRaster::new(&g.device);
+        for (flip, double_sided) in [(false, true), (false, false), (true, true), (true, false)] {
+            let depths = depth_map(
+                &g,
+                &raster,
+                &scene(flip),
+                &alpha_resources(&g, double_sided),
+            );
+            check(
+                &format!("depth map, flipped {flip}, two-sided {double_sided}"),
+                |x, y| depths[(y * W + x) as usize] != 1.0,
+                false,
+                false,
+            );
+        }
     }
 }
 
@@ -705,28 +718,30 @@ fn a_depth_map_holds_the_cut_out_from_both_sides() {
 #[test]
 fn a_depth_map_holds_the_pixels_a_cell_keeps() {
     let _lock = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
-    let Some(g) = gpu() else { return };
-    let raster = helio_pass_vg_raster::depth::VgDepthRaster::new(&g.device);
-    let cells = |normal_z| {
-        [
-            cell(12.4, 20.0, 0.6, normal_z, [0.0; 2]),
-            cell(40.0, 22.7, 1.0, normal_z, [0.0; 2]),
-        ]
-    };
-    let material = material_resources(&g, false, false);
-    let drawn = cells_drawn(&g, &material, &cells(1.0), 7.0);
-    for normal_z in [1.0, -1.0] {
-        let mut pool = PagePool::default();
-        pool.push_cells(&cells(normal_z), 7.0 / 16.0, 0, 0);
-        let depths = depth_map(&g, &raster, &scene_with(pool), &material);
-        for i in 0..depths.len() {
-            assert_eq!(
-                depths[i] != 1.0,
-                drawn[i].is_some(),
-                "pixel ({}, {}), facing {normal_z}",
-                i as u32 % W,
-                i as u32 / W
-            );
+    for more in [wgpu::Features::empty(), wgpu::Features::CLIP_DISTANCES] {
+        let Some(g) = gpu_with(more) else { return };
+        let raster = helio_pass_vg_raster::depth::VgDepthRaster::new(&g.device);
+        let cells = |normal_z| {
+            [
+                cell(12.4, 20.0, 0.6, normal_z, [0.0; 2]),
+                cell(40.0, 22.7, 1.0, normal_z, [0.0; 2]),
+            ]
+        };
+        let material = material_resources(&g, false, false);
+        let drawn = cells_drawn(&g, &material, &cells(1.0), 7.0);
+        for normal_z in [1.0, -1.0] {
+            let mut pool = PagePool::default();
+            pool.push_cells(&cells(normal_z), 7.0 / 16.0, 0, 0);
+            let depths = depth_map(&g, &raster, &scene_with(pool), &material);
+            for i in 0..depths.len() {
+                assert_eq!(
+                    depths[i] != 1.0,
+                    drawn[i].is_some(),
+                    "pixel ({}, {}), facing {normal_z}",
+                    i as u32 % W,
+                    i as u32 / W
+                );
+            }
         }
     }
 }

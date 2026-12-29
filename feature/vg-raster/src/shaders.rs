@@ -161,7 +161,12 @@ pub fn depth_masked_source(binding: helio_mats::MaterialBindingConfig, tiles: bo
     depth_tiles_source(
         source,
         "let v = hw_masked_vertex(vi, draw_instance + bin_first);
-    return vg_in_tile(v.pos, v.uv, v.material);",
+    var out = vg_in_tile(v.pos);
+    out.uv = v.uv;
+    out.material = v.material;
+    out.keep = v.keep;
+    out.square = v.square;
+    return out;",
     )
 }
 /// The solid surfaces of a depth map: Tier 1's vertex stage, or with `tiles` the one that draws
@@ -173,7 +178,7 @@ pub fn depth_solid_source(tiles: bool) -> String {
     }
     depth_tiles_source(
         source,
-        "return vg_in_tile(hw_vertex(vi, draw_instance + bin_first).pos, vec2<f32>(0.0), 0u);",
+        "return vg_in_tile(hw_vertex(vi, draw_instance + bin_first).pos);",
     )
 }
 /// `source` with [`DEPTH_TILES`] and its entry point, whose text is `body`.

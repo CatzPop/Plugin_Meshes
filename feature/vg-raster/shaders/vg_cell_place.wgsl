@@ -9,10 +9,11 @@
 //
 // Requires vg_format.wgsl, vg_bindings.wgsl, vg_decode.wgsl, vg_cells.wgsl.
 
-// Half the square's edge in clip space (over the clip w: in ndc), across and up.
+// Half the square's edge in clip space (over the clip w: in ndc), across and up, in the view the
+// last `vg_cluster_transform` is drawn in.
 fn vg_cell_reach(cl: VgCluster, m: mat4x4<f32>) -> vec2<f32> {
     // A row of the view's projection is as long as it stretches that way.
-    let vp = vg_cameras[vg_params.view_index].view_proj;
+    let vp = vg_cameras[vg_drawn_view].view_proj;
     let across = length(vec3<f32>(vp[0].x, vp[1].x, vp[2].x));
     let up = length(vec3<f32>(vp[0].y, vp[1].y, vp[2].y));
     return 0.5 * vg_cell_size(cl) * vg_cell_scale(m) * vec2<f32>(across, up);

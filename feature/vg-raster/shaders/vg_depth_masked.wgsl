@@ -6,8 +6,11 @@
 
 // What the test reads of `MVsOut` (`TileVsOut`, `vg_depth_tiles.wgsl`, has the same).
 struct DepthMaskedIn {
+    @builtin(position) pos: vec4<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) @interpolate(flat) material: u32,
+    @location(5) @interpolate(flat) keep: u32,
+    @location(6) square: vec2<f32>,
 }
 
 @fragment
