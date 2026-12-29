@@ -133,6 +133,7 @@ struct LevelsDue(Mutex<Vec<Entity>>);
 
 /// Give `meshes` the level of detail for how large they were last drawn, the
 /// next time the scene is written ([`choose_skinned_levels`]).
+#[cfg(feature = "gpu")]
 pub(crate) fn ask_for_levels(world: &World, meshes: Vec<Entity>) {
     if !meshes.is_empty() {
         let due = world.extension::<LevelsDue>();

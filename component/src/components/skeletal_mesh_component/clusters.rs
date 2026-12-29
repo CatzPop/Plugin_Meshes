@@ -98,6 +98,7 @@ impl Clusters {
     }
 
     /// Where the cluster data is kept.
+    #[cfg(any(feature = "gpu", test))]
     pub fn file(&self) -> PathBuf {
         skeletal_assets::skmesh::clusters_file(&self.mesh)
     }
