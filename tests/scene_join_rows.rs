@@ -16,6 +16,7 @@ use helio_pass_object_batch::scene_join::{
     BufferHandle, BufferKey, ENTITY_GENERATIONS_KEY, SceneBufferProjection, SceneDerivation,
     SceneDerivationContext,
 };
+use meshes_component::authored_lod::{AuthoredLodKeys, AuthoredLodSelection};
 use meshes_component::components::{MeshAssetPath, StaticMeshComponent};
 use pulsar_scenedb::{Entity, SceneDb};
 
@@ -67,8 +68,9 @@ fn mesh(movability: ObjectMovability) -> StaticMeshComponent {
 struct Join {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
-    resolve: Box<dyn SceneDerivation>,
-    join: Box<dyn SceneDerivation>,
+    /// What makes the rows readers get, in the order the renderer runs it: the hierarchy, the
+    /// join, the levels authored for the meshes.
+    derivations: [Box<dyn SceneDerivation>; 3],
 }
 
 impl Join {
@@ -99,33 +101,26 @@ impl Join {
             },
         );
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        let resolved = self.resolve.derive(
-            &SceneDerivationContext {
-                device: &self.device,
-                queue: &self.queue,
-                inputs: &inputs,
-                world_origin: origin,
-            },
-            &mut encoder,
-        );
-        for (key, handle) in resolved.buffers {
-            inputs.insert(key, handle);
+        for derivation in &mut self.derivations {
+            let output = derivation.derive(
+                &SceneDerivationContext {
+                    device: &self.device,
+                    queue: &self.queue,
+                    inputs: &inputs,
+                    world_origin: origin,
+                },
+                &mut encoder,
+            );
+            for (key, handle) in output.buffers {
+                inputs.insert(key, handle);
+            }
+            for (key, rows) in output.flushed {
+                inputs.set_flushed_rows(key, rows);
+            }
         }
-        for (key, rows) in resolved.flushed {
-            inputs.set_flushed_rows(key, rows);
-        }
-        let output = self.join.derive(
-            &SceneDerivationContext {
-                device: &self.device,
-                queue: &self.queue,
-                inputs: &inputs,
-                world_origin: origin,
-            },
-            &mut encoder,
-        );
         self.queue.submit([encoder.finish()]);
-        for (key, handle) in output.buffers {
-            inputs.insert(key, handle);
+        for derivation in &mut self.derivations {
+            derivation.after_submit();
         }
         inputs
     }
@@ -205,8 +200,16 @@ fn position_of(join: &Join, out: &SceneBufferProjection, instance: Entity) -> [f
 
 fn join_for(device: &Arc<wgpu::Device>, queue: &Arc<wgpu::Queue>) -> Join {
     Join {
-        resolve: engine_backend::scene::hierarchy_resolve(device),
-        join: engine_backend::scene::scene_join(device, true),
+        derivations: [
+            engine_backend::scene::hierarchy_resolve(device),
+            engine_backend::scene::scene_join(device, true),
+            Box::new(AuthoredLodSelection::new(
+                device,
+                AuthoredLodKeys::standard(),
+                None,
+                engine_backend::gpu::Uploads::new(device),
+            )),
+        ],
         device: Arc::clone(device),
         queue: Arc::clone(queue),
     }
@@ -268,12 +271,7 @@ fn moving_a_folder_moves_the_meshes_inside_it() {
         .collect();
 
     engine_backend::scene::ensure_gpu_mirror(&mut scene, Arc::clone(&device), Arc::clone(&queue));
-    let mut join = Join {
-        resolve: engine_backend::scene::hierarchy_resolve(&device),
-        join: engine_backend::scene::scene_join(&device, true),
-        device,
-        queue,
-    };
+    let mut join = join_for(&device, &queue);
     let out = join.run(&mut scene);
     assert_eq!(position_of(&join, &out, children[0]), [3.0, 0.0, 0.0]);
 
@@ -341,12 +339,7 @@ fn the_gpu_composes_a_parent_chain_like_the_cpu() {
     );
 
     engine_backend::scene::ensure_gpu_mirror(&mut scene, Arc::clone(&device), Arc::clone(&queue));
-    let mut join = Join {
-        resolve: engine_backend::scene::hierarchy_resolve(&device),
-        join: engine_backend::scene::scene_join(&device, true),
-        device,
-        queue,
-    };
+    let mut join = join_for(&device, &queue);
     let out = join.run(&mut scene);
     let model = join.mesh_rows(&out, instance)[0].transform;
     let expected = engine_backend::scene::hierarchy_transform::world_matrix_of(&scene.world, leaf)
@@ -392,12 +385,7 @@ fn a_mesh_on_a_planet_keeps_its_millimetres() {
     );
 
     engine_backend::scene::ensure_gpu_mirror(&mut scene, Arc::clone(&device), Arc::clone(&queue));
-    let mut join = Join {
-        resolve: engine_backend::scene::hierarchy_resolve(&device),
-        join: engine_backend::scene::scene_join(&device, true),
-        device,
-        queue,
-    };
+    let mut join = join_for(&device, &queue);
     // The frame origin as the renderer snaps it: on a 1024 m cell.
     let origin = glam::DVec3::new(1024.0, 6_371_328.0, 0.0);
     for frame in 0..4 {

@@ -182,11 +182,7 @@ fn cs_join_meshes(@builtin(global_invocation_id) gid: vec3<u32>) {
             break;
         }
         let section = sections[slot];
-        // A tile's own sphere, or the instance's.
-        var sphere = local;
-        if section.bounds[3] > 0.0 {
-            sphere = section.bounds;
-        }
+        let sphere = section_sphere(section, local);
         let center = rotation * (vec3<f32>(sphere[0], sphere[1], sphere[2]) * scale) + position;
         let radius = max(sphere[3] * largest, 0.0);
         // A section whose material does not exist yet (the frame its mesh was

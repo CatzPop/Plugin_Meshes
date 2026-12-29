@@ -122,10 +122,9 @@ fn place_instance(row: u32, at: Placement) {
         if stamp[slot] == u.run {
             continue;
         }
-        // A tile's own sphere, or the instance's (as the full join).
         var sphere = local;
-        if slot < arrayLength(&sections) && sections[slot].bounds[3] > 0.0 {
-            sphere = sections[slot].bounds;
+        if slot < arrayLength(&sections) {
+            sphere = section_sphere(sections[slot], local);
         }
         let center = at.rotation * (vec3<f32>(sphere[0], sphere[1], sphere[2]) * at.scale)
             + at.position;
