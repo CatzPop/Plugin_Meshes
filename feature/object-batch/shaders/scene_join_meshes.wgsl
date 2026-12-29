@@ -34,7 +34,7 @@ struct MeshJoinUniforms {
 @group(0) @binding(12) var<storage, read> material_keys: array<MaterialKey>;
 // Per-owner heads then per-instance links of a linked list of the placed
 // instances each owner carries (`head + 1`, 0 ends the list), rebuilt by every
-// full join so a later moved-owner join can find an owner's instances.
+// full join so a later moved join can find an owner's instances.
 @group(0) @binding(13) var<storage, read_write> link: array<atomic<u32>>;
 // Per object: the space (coordinate-space slot of its nearest rigid frame) it is
 // drawn in, zero for the world. Absent (a zero-length buffer) outside a hierarchy.
@@ -182,11 +182,7 @@ fn cs_join_meshes(@builtin(global_invocation_id) gid: vec3<u32>) {
             break;
         }
         let section = sections[slot];
-        // A tile's own sphere, or the instance's.
-        var sphere = local;
-        if section.bounds[3] > 0.0 {
-            sphere = section.bounds;
-        }
+        let sphere = section_sphere(section, local);
         let center = rotation * (vec3<f32>(sphere[0], sphere[1], sphere[2]) * scale) + position;
         let radius = max(sphere[3] * largest, 0.0);
         // A section whose material does not exist yet (the frame its mesh was

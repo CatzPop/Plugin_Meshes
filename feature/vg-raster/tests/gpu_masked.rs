@@ -565,7 +565,9 @@ fn depth_map(
     s: &Scene,
     alpha: &Alpha,
 ) -> Vec<f32> {
-    use helio_pass_vg_raster::depth::{VgDepthInputs, SHADOW_DEPTH_FORMAT};
+    use helio_pass_vg_raster::depth::{
+        VgDepthInputs, VgDepthTile, SHADOW_DEPTH_FORMAT, TILES_BYTES,
+    };
     let depth = g.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("depth map"),
         size: wgpu::Extent3d {
@@ -616,11 +618,18 @@ fn depth_map(
         &state,
         wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::VERTEX,
     );
+    let tiles = buffer_init(
+        g,
+        "tiles",
+        &[VgDepthTile::default(); TILES_BYTES as usize / std::mem::size_of::<VgDepthTile>()],
+        wgpu::BufferUsages::UNIFORM,
+    );
     let view_refs: Vec<&wgpu::TextureView> = alpha.views.iter().collect();
     let groups = raster.groups(
         &g.device,
         &VgDepthInputs {
             camera: &camera,
+            tiles: &tiles,
             pages: &pages,
             asset_quant: &quant,
             visible: &visible,
@@ -660,7 +669,7 @@ fn depth_map(
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        raster.draw(&mut pass, &groups, &state);
+        raster.draw(&mut pass, &groups, &state, 0);
     }
     g.queue.submit([enc.finish()]);
     read_vis(g, &depth)

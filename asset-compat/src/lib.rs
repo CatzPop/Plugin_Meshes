@@ -6,6 +6,7 @@
 
 mod bvh;
 mod camera_converter;
+pub mod gltf_materials;
 mod ies;
 mod light_converter;
 mod lut;
@@ -230,7 +231,9 @@ pub fn load_scene_file_with_config<P: AsRef<Path>>(
 
     // Convert to Helio structures
     let config = config.limited_for(extension);
-    convert_scene(&solid_scene, &base_dir, &config)
+    let mut scene = convert_scene(&solid_scene, &base_dir, &config)?;
+    gltf_materials::apply_file(path, &mut scene);
+    Ok(scene)
 }
 
 /// The formats a source can have, whichever way it is loaded.
@@ -414,7 +417,9 @@ pub fn load_scene_file_with_values<P: AsRef<Path>>(
     // Honour the conversion-layer keys (uv flip, scale) during conversion; the
     // loader has already honoured the ones it understands.
     let config = LoadConfig::from_option_values(values).limited_for(extension);
-    convert_scene(&solid_scene, &base_dir, &config)
+    let mut scene = convert_scene(&solid_scene, &base_dir, &config)?;
+    gltf_materials::apply_file(path, &mut scene);
+    Ok(scene)
 }
 
 /// Load a 3D scene from embedded bytes using a known format identifier.
@@ -464,7 +469,11 @@ pub fn load_scene_bytes_with_config(
         .unwrap_or_else(|| PathBuf::from("."));
 
     let config = config.limited_for(format_id);
-    convert_scene(&solid_scene, &conversion_base_dir, &config)
+    let mut scene = convert_scene(&solid_scene, &conversion_base_dir, &config)?;
+    if matches!(format_id, "gltf" | "glb") {
+        gltf_materials::apply(bytes, &mut scene);
+    }
+    Ok(scene)
 }
 
 /// Result type for asset loading operations

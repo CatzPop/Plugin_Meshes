@@ -1,4 +1,4 @@
-//! Mesh impostors on the GPU (`.agents/MESH_IMPOSTOR_PLAN.md`): a baked
+//! Mesh impostors on the GPU (`docs/public/docs/engine-dev/geometry/mesh-impostors.md`): a baked
 //! atlas as textures ([`ImpostorAtlas`]) and the march of one ray against it
 //! ([`MARCH_WGSL`]).
 //!

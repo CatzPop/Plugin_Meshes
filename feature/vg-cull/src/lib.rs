@@ -1,4 +1,4 @@
-//! Virtual geometry GPU culling and selection (plan: `.agents/plans/virtual-geometry.md`
+//! Virtual geometry GPU culling and selection (plan: `docs/public/docs/engine-dev/geometry/virtual-geometry.md`
 //! sections 2.1, 4, 5.3).
 //!
 //! One instance-agnostic traversal answers "which clusters of which instances
@@ -234,6 +234,10 @@
 //! * A group's clusters share their parent's sphere and error, so whether the
 //!   parent is refined is asked once a group (`parent_refines`), before any of
 //!   its clusters becomes a job.
+//! * The instance tree is entered at the nodes `START_LEVELS` below its root, one a thread of
+//!   `cs_seed`, so the first wave has work for as many workgroups as there are such nodes. The
+//!   nodes above are not tested: a wave tests 64 jobs as fast as one, and from the root the first
+//!   `START_LEVELS` waves of the dispatch would each hold a handful of jobs of one workgroup.
 //! * A run that seeds its instances writes no job an instance: the first slots
 //!   of its early queue stand for the live instance rows themselves
 //!   (`queue_seeds` in the shader) and take no room in it.
@@ -633,7 +637,18 @@ pub mod stats_ext {
     pub const VALVE_ACTED: u32 = 7;
     /// Clusters drawn although the cut asks for finer ones, which are not in the pool.
     pub const COARSER: u32 = 8;
-    pub const COUNT: u32 = 9;
+    /// Waves the early phase's workgroups ran jobs in, all of them together.
+    pub const WAVES_WORKED: u32 = 9;
+    /// Waves they waited for work in.
+    pub const WAVES_IDLE: u32 = 10;
+    /// The waves of the workgroup that went through the most: how long the early phase's chain of
+    /// work is, whatever the device runs side by side.
+    pub const WAVES_LONGEST: u32 = 11;
+    /// The views something is missing in ([`COARSER`]) and those an instance was walked for
+    /// ([`INSTANCES_WALKED`]), a bit a view: kept by a cull of several ([`super::FLAG_VIEWS`]).
+    pub const VIEWS_COARSER: u32 = 12;
+    pub const VIEWS_WALKED: u32 = 13;
+    pub const COUNT: u32 = 14;
 }
 
 /// A decoded stats sample (one to a few frames old: the async readback of
@@ -669,6 +684,8 @@ pub struct VgCullStats {
     pub sw_too_large: u32,
     /// Waits the traversal gave up (0 in a healthy frame).
     pub spin_cut: u32,
+    /// The early phase's waves: with work, without, and the longest workgroup's.
+    pub waves: [u32; 3],
 }
 
 impl VgCullStats {
@@ -717,6 +734,11 @@ impl VgCullStats {
             clusters_thinned: sx(stats_ext::CLUSTERS_THINNED),
             sw_too_large: sx(stats_ext::SW_TOO_LARGE),
             spin_cut: sx(stats_ext::SPIN_CUT),
+            waves: [
+                sx(stats_ext::WAVES_WORKED),
+                sx(stats_ext::WAVES_IDLE),
+                sx(stats_ext::WAVES_LONGEST),
+            ],
         })
     }
 
@@ -783,6 +805,8 @@ pub const FLAG_ONE_CUT_OUT_BIN: u32 = 512;
 pub const FLAG_COMPOSED_NO_DEPTH: u32 = 128;
 /// No decision remembers last frame's ([`crate::VgCullConfig::history`] off).
 pub const FLAG_NO_HISTORY: u32 = 1024;
+/// The run keeps which of its views lack something ([`crate::VgCullConfig::views`]).
+pub const FLAG_VIEWS: u32 = 2048;
 
 // ── Shader assembly ────────────────────────────────────────────────────────
 
@@ -843,6 +867,7 @@ pub fn wgsl_constants() -> String {
     u("VGC_FLAG_ONE_CUT_OUT_BIN", FLAG_ONE_CUT_OUT_BIN);
     u("VGC_FLAG_COMPOSED_NO_DEPTH", FLAG_COMPOSED_NO_DEPTH);
     u("VGC_FLAG_NO_HISTORY", FLAG_NO_HISTORY);
+    u("VGC_FLAG_VIEWS", FLAG_VIEWS);
     u("VGC_ST_REPORT", state::REPORT);
     u("VGC_ST_STATX", state::STATS_EXT);
     u("VGC_WAVE_MAX", WAVE_MAX);
@@ -856,6 +881,11 @@ pub fn wgsl_constants() -> String {
         ("SPIN_CUT", stats_ext::SPIN_CUT),
         ("VALVE_ACTED", stats_ext::VALVE_ACTED),
         ("COARSER", stats_ext::COARSER),
+        ("WAVES_WORKED", stats_ext::WAVES_WORKED),
+        ("WAVES_IDLE", stats_ext::WAVES_IDLE),
+        ("WAVES_LONGEST", stats_ext::WAVES_LONGEST),
+        ("VIEWS_COARSER", stats_ext::VIEWS_COARSER),
+        ("VIEWS_WALKED", stats_ext::VIEWS_WALKED),
         ("COUNT", stats_ext::COUNT),
     ] {
         u(&format!("VGC_STATX_{name}"), v);

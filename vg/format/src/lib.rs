@@ -1,4 +1,4 @@
-//! Virtual-geometry shared formats (plan: `.agents/plans/virtual-geometry.md`).
+//! Virtual-geometry shared formats (plan: `docs/public/docs/engine-dev/geometry/virtual-geometry.md`).
 //!
 //! Single source of truth for every struct and bit layout that crosses the
 //! offline builder (`helio-vg-build`), the streamer (`helio-vg-stream`) and
@@ -942,6 +942,11 @@ pub const INST_REVERSED_FACES: u32 = 1 << 11;
 /// ([`GpuAssetHeader::FLAG_SKINNED`]) and its pose is the row of the pose table
 /// ([`skin::PoseRow`]) its mesh instance has.
 pub const INST_SKINNED: u32 = 1 << 12;
+/// Which of a cull's views the instance is for (`vg_inst_view`), under [`INST_VIEWS`]: 0 but in the
+/// seeds of a cull of several, such as the faces of a shadow atlas.
+pub const INST_VIEW_SHIFT: u32 = 13;
+/// Views one cull holds at the most.
+pub const INST_VIEWS: u32 = 8;
 /// An instance an owner published ([`VgPublished`], `VG_INST_PUBLISHED`):
 /// `object_row` indexes the owner's objects table (`vg_published_objects`, the
 /// `StaticObjectRow` layout) instead of the scene join's `static_objects`.
@@ -1611,8 +1616,15 @@ mod tests {
             | INST_PUBLISHED
             | (INST_TIER_MASK << INST_TIER_SHIFT)
             | (INST_SECTION_MASK << INST_SECTION_SHIFT);
-        for own in [INST_SWAYS, INST_REVERSED_FACES, INST_SKINNED] {
+        let views = (INST_VIEWS - 1) << INST_VIEW_SHIFT;
+        assert!(WGSL.contains(&format!(
+            "const VG_INST_VIEW_SHIFT: u32 = {INST_VIEW_SHIFT}u;"
+        )));
+        assert!(WGSL.contains(&format!("const VG_INST_VIEWS: u32 = {INST_VIEWS}u;")));
+        let late = [INST_SWAYS, INST_REVERSED_FACES, INST_SKINNED, views];
+        for own in late {
             assert_eq!(used & own, 0);
         }
+        assert_eq!(late.iter().sum::<u32>(), late.iter().fold(0, |a, b| a | b));
     }
 }

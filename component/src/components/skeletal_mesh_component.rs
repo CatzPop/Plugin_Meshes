@@ -48,9 +48,15 @@ mod clusters;
 pub(crate) use clusters::Clusters;
 pub use skeletal_assets::skmesh::CLUSTERS_EXTENSION;
 mod geometry;
+#[cfg(feature = "gpu")]
+pub(crate) use geometry::ask_for_levels;
+#[cfg(all(test, feature = "gpu"))]
+pub(crate) use geometry::tests::mesh as mesh_of_levels;
 pub use geometry::{SkinnedLevels, choose_skinned_levels};
 mod rest_pose;
 mod seen;
+#[cfg(feature = "gpu")]
+pub(crate) use seen::now;
 mod shared_pose;
 pub use rest_pose::skeleton_file_changed;
 pub use shared_pose::{
@@ -90,8 +96,8 @@ pub struct SkeletalMeshComponent {
     /// Draw this mesh through virtual geometry: clusters of it, each as fine as the screen can
     /// show, posed on the graphics card. It draws classically until its cluster data is
     /// prepared and resident, with a blended material, and whenever the project's virtual
-    /// geometry mode is Off. Its shadow and what rays see of it follow the mesh's own levels
-    /// of detail either way.
+    /// geometry mode is Off. What rays see of it follows the mesh's own levels of detail
+    /// either way.
     #[property]
     #[serde(default)]
     pub virtual_geometry: bool,
@@ -279,7 +285,8 @@ impl SkeletalMeshComponent {
     /// A number for [`Self::binding`], without making it.
     pub fn bound(&self) -> u64 {
         use std::hash::{Hash, Hasher};
-        let mut hash = std::hash::DefaultHasher::new();
+        // Every animator asks in every phase.
+        let mut hash = rustc_hash::FxHasher::default();
         self.mesh.as_ref().map(|m| m.as_str()).hash(&mut hash);
         let skeleton = self.mesh_skeleton.as_ref();
         skeleton.map(|s| s.as_str()).hash(&mut hash);
@@ -287,9 +294,16 @@ impl SkeletalMeshComponent {
     }
 
     /// A renderer has it `span` of its view's height large, or would were it
-    /// `in_view`.
-    pub fn drawn_as(&self, span: f32, in_view: bool) {
+    /// `in_view`. Whether that asks for another level of detail than it shows.
+    pub fn drawn_as(&self, span: f32, in_view: bool) -> bool {
         self.seen.note(span, in_view);
+        self.level_due().is_some()
+    }
+
+    /// As if no renderer had drawn it yet.
+    #[cfg(test)]
+    pub(crate) fn seen_forgotten(&self) {
+        self.seen.forget();
     }
 
     /// How much of the view's height its renderers last had it span, less for
@@ -435,6 +449,15 @@ impl SkeletalMeshComponent {
         self.levels = levels;
         self.show_level(0);
         self.bounds_local = bounding_sphere(self.vertices.iter().map(|v| v.position));
+    }
+
+    /// `asset` as if it had loaded, to be drawn as clusters.
+    #[cfg(all(test, feature = "gpu"))]
+    pub(crate) fn hold(&mut self, asset: &skeletal_assets::skmesh::SkeletalMeshAsset) {
+        self.load_mesh(geometry::levels(asset).into());
+        self.clusters = clusters::Clusters::of(asset, &Default::default(), "hero.skmesh");
+        self.loaded_mesh = Some(Arc::new(asset.clone()));
+        self.virtual_geometry = true;
     }
 
     /// Recompute [`Self::diagnostics`] from the resolved links.

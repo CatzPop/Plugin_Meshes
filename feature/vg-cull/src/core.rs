@@ -428,6 +428,11 @@ pub struct VgCullConfig {
     /// its own view alone, for a cull that sees another view each time it is recorded (the faces
     /// of a shadow map). Needs [`Self::two_phase_occlusion`] off.
     pub history: bool,
+    /// The run's instances are of several views, each naming its own by its flags
+    /// ([`helio_vg_format::INST_VIEW_SHIFT`]) among the cameras it is recorded with (the faces of a
+    /// shadow atlas, cut together): which of them lacks something is kept
+    /// ([`stats_ext::VIEWS_COARSER`]). Needs [`Self::two_phase_occlusion`] and the depth tests off.
+    pub views: bool,
 }
 
 impl Default for VgCullConfig {
@@ -461,6 +466,7 @@ impl Default for VgCullConfig {
             min_instance_px: crate::INSTANCE_MIN_PX,
             two_pass_over_current_hiz: false,
             history: true,
+            views: false,
         }
     }
 }
@@ -1802,6 +1808,9 @@ impl VgCullCore {
         }
         if !self.config.history {
             flags |= crate::FLAG_NO_HISTORY;
+        }
+        if self.config.views {
+            flags |= crate::FLAG_VIEWS;
         }
         if self.config.report {
             flags |= crate::FLAG_REPORT;

@@ -1,4 +1,4 @@
-//! Virtual-geometry offline builder (plan: `.agents/plans/virtual-geometry.md`,
+//! Virtual-geometry offline builder (plan: `docs/public/docs/engine-dev/geometry/virtual-geometry.md`,
 //! section 2.1 / task T2).
 //!
 //! Pure CPU: an indexed triangle mesh goes in, a `.vgeo` byte blob comes out

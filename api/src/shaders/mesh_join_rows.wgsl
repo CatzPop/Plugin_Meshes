@@ -13,6 +13,14 @@ struct Section {
     bounds: array<f32, 4>,
 }
 
+/// The local sphere `section` is culled by: its own (a tile's), or its `instance`'s.
+fn section_sphere(section: Section, instance: array<f32, 4>) -> array<f32, 4> {
+    if section.bounds[3] > 0.0 {
+        return section.bounds;
+    }
+    return instance;
+}
+
 /// `helio_mats::instance::MaterialKeyComponent` (16 bytes): how draws with
 /// the instance sort and group. `live` is 0 for no instance.
 struct MaterialKey {
