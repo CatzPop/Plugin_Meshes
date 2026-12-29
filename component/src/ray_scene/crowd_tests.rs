@@ -244,27 +244,27 @@ fn a_crowd_traces_one_blas_for_each_pose() {
     assert_eq!(stage.blases(), (0, 0));
 }
 
-/// A pose is built and traced in the frame it is first shown.
+/// A pose is built and traced in the frame it is first shown, however many show it.
 #[test]
 fn a_shared_pose_is_traced_in_the_frame_that_shows_it() {
     let Some(mut stage) = Stage::new() else {
         eprintln!("skipping: no GPU adapter with ray queries available");
         return;
     };
-    let crowd: Vec<Entity> = (0..3).map(|_| stage.character()).collect();
+    let crowd: Vec<Entity> = (0..250).map(|_| stage.character()).collect();
     stage.frame();
-    stage.frames(2, 3);
+    stage.frames(2, 250);
     for step in 0..5 {
         let shown = pose(step as f32);
         for entity in &crowd {
             show_shared_pose(&mut stage.world, *entity, &shown);
         }
-        stage.frames(1, 3);
+        stage.frames(1, 250);
         for entity in &crowd {
             assert!(stage.traced_as_shown(*entity), "step {step}");
         }
-        // Their rows read the new pose's vertices.
-        let vertex = stage.skins.instance(crowd[0]).unwrap().cache_vertex;
+        // Their rows read the vertices they are drawn from.
+        let vertex = stage.skins.drawn_vertex(crowd[0]).unwrap();
         let rows = stage.rays.table.rows();
         for (slot, instance) in stage.rays.instances.iter().enumerate() {
             let row = rows[instance.custom_data as usize];

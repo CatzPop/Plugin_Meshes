@@ -29,8 +29,8 @@
 //!   so a crowd costs a row a head and moving on to a pose the cache holds
 //!   costs no pass. The range stays for a while when nobody shows it. It has
 //!   no previous positions: at that size a pose's own motion is under a pixel,
-//!   and the instance's comes from its transform. Rays follow a crowd's poses
-//!   in turn ([`TRACED_CHANGES`]), and may be some frames behind what is drawn.
+//!   and the instance's comes from its transform. Rays go on to a pose in the
+//!   frame that draws it: a body traced in an earlier one shades itself black.
 //! - **Virtual geometry.** An instance drawn as clusters is posed where it is
 //!   drawn, from its matrices in [`helio_mesh_api::SKIN_POSES`]
 //!   (`crate::pose_table`, which the cache fills with what each instance
@@ -100,8 +100,6 @@ const INITIAL_VERTICES: u32 = 1 << 14;
 const EVICT_FRAMES: u32 = 300;
 /// Frames the range of a shared pose is kept while nobody shows it.
 const SHARED_KEPT: u64 = 300;
-/// Instances whose shared pose changes for rays in a frame, about.
-const TRACED_CHANGES: u64 = 100;
 /// Marks a job whose range [`SkinCache::shrink`] has moved already.
 const MOVED: u32 = 1 << 31;
 const JOB_BYTES: u64 = std::mem::size_of::<SkinJob>() as u64;
@@ -194,8 +192,6 @@ struct SharedAt {
 struct Follow {
     key: SharedKey,
     shown: SharedAt,
-    /// The one rays see: it follows `shown` a little later.
-    traced: SharedAt,
 }
 
 /// The ranges of the shared poses held. A crowd asks for the one each of it
@@ -680,7 +676,7 @@ impl SkinCache {
     /// `entity`'s range, if the cache holds it.
     pub fn instance(&self, entity: Entity) -> Option<SkinnedInstance> {
         if let Some(follow) = self.follows.get(&entity) {
-            return self.shared.get(follow.traced).map(Shared::instance);
+            return self.shared.get(follow.shown).map(Shared::instance);
         }
         self.entries.get(&entity).map(|e| SkinnedInstance {
             cache_vertex: e.cache,
@@ -689,6 +685,14 @@ impl SkinCache {
             revision: e.revision,
             shared: None,
         })
+    }
+
+    /// The first vertex `entity` is drawn from.
+    #[cfg(test)]
+    pub(crate) fn drawn_vertex(&self, entity: Entity) -> Option<u32> {
+        let row = self.row_values.get(entity.index() as usize)?;
+        let mesh = self.instance(entity)?.mesh_vertex;
+        (row.resident != 0).then(|| row.offset.wrapping_add(mesh))
     }
 
     /// Where the shared pose numbered `serial` is; `None` once it was let go.
@@ -1310,9 +1314,6 @@ impl SkinCache {
         moved: &mut Vec<Entity>,
         encoder: &mut wgpu::CommandEncoder,
     ) {
-        // Rays see a crowd's poses change in turn: each change is a mesh of
-        // theirs to look at again.
-        let turns = (sharing.len() as u64).div_ceil(TRACED_CHANGES).max(1);
         for &Sharing { entity, seen, key } in sharing {
             let follow = self.follows.get(&entity).copied();
             let held = follow.filter(|f| f.key == key && self.shared.get(f.shown).is_some());
@@ -1339,29 +1340,9 @@ impl SkinCache {
             let shared = self.shared.get_mut(at).expect("held or made above");
             shared.used = self.frame;
             let row = shared.row();
-            let turn = (self.frame + u64::from(entity.index())).is_multiple_of(turns);
-            // Rays keep to the one before until it is this one's turn.
-            let kept = follow.filter(|f| f.traced != at && !turn).and_then(|f| {
-                let before = self.shared.get_mut(f.traced)?;
-                (before.key.0 == key.0).then(|| {
-                    before.used = self.frame;
-                    f.traced
-                })
-            });
-            let next = Follow {
-                key,
-                shown: at,
-                traced: kept.unwrap_or(at),
-            };
-            let retraced = follow.is_none_or(|f| f.traced != next.traced);
-            let changed = follow.is_none_or(|f| f.shown != at);
-            if retraced {
+            if follow.is_none_or(|f| f.shown != at) {
                 moved.push(entity);
-            }
-            if changed || retraced {
-                self.follows.insert(entity, next);
-            }
-            if changed {
+                self.follows.insert(entity, Follow { key, shown: at });
                 self.write_row(entity.index(), row);
             }
         }
