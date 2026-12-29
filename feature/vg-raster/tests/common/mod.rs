@@ -46,11 +46,7 @@ pub fn texels(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Textur
     let bytes = readback.slice(..).get_mapped_range().unwrap();
     bytes
         .chunks_exact(row as usize)
-        .flat_map(|row| {
-            row[..size.width as usize * 4]
-                .chunks_exact(4)
-                .map(|texel| u32::from_le_bytes(texel.try_into().unwrap()))
-        })
+        .flat_map(|row| bytemuck::pod_collect_to_vec::<u8, u32>(&row[..size.width as usize * 4]))
         .collect()
 }
 
