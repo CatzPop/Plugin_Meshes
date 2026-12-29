@@ -678,6 +678,7 @@ mod authority_tests {
 
     /// The skin buffers' `#[gpu(buffer = ...)]` attributes (which take no
     /// const) name the meshes api's keys.
+    #[cfg(feature = "gpu")]
     #[test]
     fn skin_buffers_are_the_mesh_api_keys() {
         assert_eq!(
