@@ -23,17 +23,17 @@ use helio_core::PortReads;
 use helio_core::{BlasGeometry, BlasManager, BlasSegment, TlasInstanceInput, TlasManager};
 use helio_frame_api::rays::stream::SurfaceDetail;
 use helio_frame_api::rays::stream::{
-    self, MASK_ALL, MASK_MOVABLE, MASK_STATIC, RayClass, SPACE_ANY, SceneHit, SceneRay,
-    SceneSurface, Stream, StreamBuffers, TracerId, space_of_slot, way_through,
+    self, space_of_slot, way_through, RayClass, SceneHit, SceneRay, SceneSurface, Stream,
+    StreamBuffers, TracerId, MASK_ALL, MASK_MOVABLE, MASK_STATIC, SPACE_ANY,
 };
 use helio_mats::{MaterialProgram, MaterialPrograms};
 use helio_mesh_api::{
-    RAY_INSTANCE_MASKED, RAY_INSTANCE_PROXY, RAY_INSTANCE_TWO_SIDED, RAY_SPACE_GROUP, RayInstance,
-    RayTransform,
+    RayInstance, RayTransform, RAY_INSTANCE_MASKED, RAY_INSTANCE_PROXY, RAY_INSTANCE_TWO_SIDED,
+    RAY_SPACE_GROUP,
 };
 use helio_pass_mesh_rays::surfaces::MeshHitScene;
 use helio_pass_mesh_rays::{
-    HitPrograms, MeshHitSurfaces, MeshRayScene, MeshRayTracer, StreamBindings, payload,
+    payload, HitPrograms, MeshHitSurfaces, MeshRayScene, MeshRayTracer, StreamBindings,
 };
 use wgpu::util::DeviceExt;
 
@@ -1377,7 +1377,11 @@ fn cut_outs_stop_rays_only_where_their_alpha_passes() {
         gpu,
         64,
         |x, y| {
-            if (x / 8 + y / 8) % 2 == 0 { 255 } else { 0 }
+            if (x / 8 + y / 8) % 2 == 0 {
+                255
+            } else {
+                0
+            }
         },
     );
     let quads = [cut_out(20.0), floor];
@@ -3396,10 +3400,9 @@ fn without_ground_rows_every_query_misses() {
         .map(|i| down_from(Vec3::new(i as f32 * 0.2 - 7.0, 3.0, 1.0), 10.0))
         .collect();
     let hits = answer_ground(gpu, &scene, &queries);
-    assert!(
-        hits.iter()
-            .all(|h| *h == helio_foliage_api::GpuGroundHit::MISS)
-    );
+    assert!(hits
+        .iter()
+        .all(|h| *h == helio_foliage_api::GpuGroundHit::MISS));
 }
 
 // ── In a graph ──────────────────────────────────────────────────────────────
@@ -3408,7 +3411,7 @@ mod graph {
     use super::*;
     use helio_core::graph::ports::{Contract, Io, Port, PortDecl, Ports, Texture, Value};
     use helio_core::{PassContext, PassIo, PrepareContext, RenderPass, Result as HelioResult};
-    use helio_feature_api::{Feature, FeatureRegistrar, pass_node};
+    use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
     use helio_frame_api::{FrameNode, Slot};
     use helio_mats::host_rows::MaterialComponent;
     use helio_mesh_host::ray_tracing::SceneDbRayTracing;
@@ -4314,7 +4317,7 @@ mod graph {
 
     impl Ports for AtPixelsIo {
         fn declare(io: &mut Io) -> Self {
-            use helio_frame_api::gbuffer::{EXTRA, GBufferReads, SSS};
+            use helio_frame_api::gbuffer::{GBufferReads, EXTRA, SSS};
             Self {
                 material: GBufferReads::declare(io),
                 sss: io.read(SSS.name, SSS),
@@ -5524,7 +5527,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             let mut scene = scene_db(&device, &queue);
             // Bright where u < 1/2, dark past it.
             let texture = register_texture(&scene.world, &device, &queue, 64, |x, _| {
-                if x < 32 { [255; 4] } else { [16, 16, 16, 255] }
+                if x < 32 {
+                    [255; 4]
+                } else {
+                    [16, 16, 16, 255]
+                }
             });
             let (centre, normal, u_axis, side) = (Vec3::new(0.0, 2.0, 0.0), -Vec3::Y, Vec3::X, 1.0);
             spawn_square(
@@ -5727,12 +5734,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                     "{what}: {e} against {reference} (se {se})"
                 );
                 let light = samples.iter().find(|s| s.found()).expect("a sample").light;
-                assert!(
-                    samples
-                        .iter()
-                        .filter(|s| s.found())
-                        .all(|s| s.light == light)
-                );
+                assert!(samples
+                    .iter()
+                    .filter(|s| s.found())
+                    .all(|s| s.light == light));
                 light
             };
             let culled = sample_at(
