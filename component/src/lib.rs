@@ -55,6 +55,7 @@ pub mod copy_budget;
 mod cut_out_micromaps;
 #[cfg(feature = "gpu")]
 mod detail_memory;
+#[cfg(feature = "gpu")]
 mod entity_map;
 #[cfg(feature = "gpu")]
 mod expected_geometry;
@@ -126,6 +127,7 @@ mod pose_table;
 mod proxy_pool;
 #[cfg(feature = "gpu")]
 pub mod ray_scene;
+#[cfg(feature = "gpu")]
 mod ray_standins;
 #[cfg(feature = "gpu")]
 mod ray_table;
