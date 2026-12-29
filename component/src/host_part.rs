@@ -25,7 +25,7 @@ use engine_backend::scene::SharedScene;
 use engine_backend::scene::lock::SceneLockExt as _;
 use engine_backend::subsystems::render::helio_renderer::RenderHostPart;
 use helio_core::SceneDerivation;
-use pulsar_scenedb::gpu::{BufferKey, GpuMirrorHandle};
+use pulsar_scenedb::gpu::GpuMirrorHandle;
 
 use crate::authored_lod::{AuthoredLodKeys, AuthoredLodSelection};
 use crate::impostor_host::ImpostorHost;
@@ -288,29 +288,12 @@ impl RenderHostPart for MeshesHostPart {
         device: &Arc<wgpu::Device>,
         mirror: &GpuMirrorHandle,
     ) -> Vec<Box<dyn SceneDerivation>> {
-        let (owners, generations, hidden, transforms) = {
-            let context = engine_backend::scene::object_join_context(false);
-            (
-                context.owners,
-                context.generations,
-                context.hidden,
-                context.transforms,
-            )
-        };
         let skins = crate::skin_cache::SkinCache::new(device.clone());
         let skin_buffers = skins.derivation();
         self.skin_cache = Some(skins);
         let lod = AuthoredLodSelection::new(
             device,
-            AuthoredLodKeys {
-                owners,
-                generations,
-                hidden,
-                transforms,
-                level_handles: BufferKey::of("lod_component_levels::handles"),
-                levels: BufferKey::of("lod_component_levels"),
-                camera: helio_core::CAMERA_BUFFER_KEY,
-            },
+            AuthoredLodKeys::standard(),
             Some(mirror.clone()),
             // Pulsar's derivations record into one encoder: they share
             // one staging pool.
