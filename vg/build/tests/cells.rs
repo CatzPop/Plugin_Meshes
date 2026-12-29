@@ -107,6 +107,62 @@ fn levels_of_cells_only_grow() {
     }
 }
 
+/// A trunk is not a cloud of dots: what stands for it is triangles as long as a cell is less than
+/// half as wide as the trunk is, so that at least one of the cubes across it is full. A tree far
+/// enough to be a few cells is only cells all the same.
+#[test]
+fn a_trunk_wider_than_a_cell_stays_triangles() {
+    const RADIUS: f32 = 0.1;
+    const AROUND: u32 = 24;
+    const TRUNK: u32 = 2;
+    let mut tree = crown(40_000, 0.02);
+    let first = tree.positions.len() as u32;
+    let rings = 121;
+    for ring in 0..rings {
+        let y = -3.0 * ring as f32 / (rings - 1) as f32;
+        for k in 0..AROUND {
+            let (sin, cos) = (std::f32::consts::TAU * k as f32 / AROUND as f32).sin_cos();
+            tree.positions.push([RADIUS * cos, y, RADIUS * sin]);
+            tree.attributes.extend(
+                helio_vg_format::VertexAttr {
+                    normal: [cos, 0.0, sin],
+                    tangent: [0.0, 1.0, 0.0],
+                    bitangent_sign: 1.0,
+                    uv0: [k as f32 / AROUND as f32, y],
+                    uv1: [0.0; 2],
+                }
+                .encode(),
+            );
+        }
+    }
+    for ring in 0..rings - 1 {
+        for k in 0..AROUND {
+            let [a, b] = [k, (k + 1) % AROUND].map(|k| first + ring * AROUND + k);
+            let [c, d] = [a, b].map(|v| v + AROUND);
+            tree.indices.extend([a, b, c, b, d, c]);
+            tree.mats.extend([TRUNK; 2]);
+        }
+    }
+    let dag = build_dag(&tree.input()).unwrap();
+    let mut finest = f32::INFINITY;
+    for c in &dag.clusters {
+        if let Some(cells) = c.cells {
+            finest = finest.min(cells.size);
+            assert!(
+                cells.size >= RADIUS || c.mat != TRUNK,
+                "cells {} large stand for a trunk {} wide",
+                cells.size,
+                2.0 * RADIUS
+            );
+        }
+    }
+    assert!(finest < RADIUS, "no cells are that small: {finest}");
+    let roots = dag.clusters.iter().filter(|c| c.parent_error.is_infinite());
+    for c in roots {
+        assert!(c.cells.is_some(), "a root of {} triangles", c.tris.len());
+    }
+}
+
 /// Each original leaf's material keeps its share of the cells: a cell is of one material.
 #[test]
 fn cells_keep_their_material() {

@@ -183,6 +183,14 @@ struct Before {
     vertices: [usize; 3],
 }
 
+/// What of a mesh goes on as volume cells, beside what goes on as triangles.
+struct InCells {
+    /// The clusters of its coarsest level.
+    cur: Vec<u32>,
+    /// The size of the cells the next level is made of.
+    size: f32,
+}
+
 impl Before {
     fn of(dag: &Dag, cur: &[u32], level: u32) -> Self {
         let stands_for = |&c: &u32| {
@@ -363,7 +371,7 @@ fn level_of_cells(
             .map(|refs| cells::cells_of(&source, refs, size))
             .collect();
         let all: Vec<&cells::Cell> = of.iter().flatten().collect();
-        let covers = cells::covers(&source, &all, size);
+        let covers = cells::covers(&source, &refs.concat(), &all, size);
         let mut left = covers.as_slice();
         let own: Vec<&[f32]> = of
             .iter()
@@ -563,11 +571,13 @@ pub(crate) fn build_dag_observed(
     let mut again: Option<u32> = None;
     // The clusters that waited, and what the reference error of their next group is at least.
     let mut waited: HashMap<u32, f32> = HashMap::new();
-    // The size of the cells the next level is made of, once they are fewer than triangles.
-    let mut cells: Option<f32> = None;
+    // What is in cells, once they are fewer than triangles.
+    let mut in_cells: Option<InCells> = None;
     loop {
-        while cur.len() > 1 {
-            if cells.is_none() && loose && level > 0 {
+        // Whether what is left as triangles is as coarse as it gets.
+        let mut settled = false;
+        loop {
+            if loose {
                 let attr = |v: u32| attr_of(&dag.vs, v);
                 let source = cells::Source {
                     vs: &dag.vs,
@@ -575,36 +585,68 @@ pub(crate) fn build_dag_observed(
                     material: &material,
                     attr: &attr,
                 };
-                let error = cells::middle_error(&cur, &dag.clusters);
-                let triangles = cur
-                    .iter()
-                    .map(|&c| dag.clusters[c as usize].tris.len())
-                    .sum();
-                cells = cells::start(&source, triangles, error, GROWTH * error);
-                if let Some(size) = cells {
+                let begun = in_cells.is_none() && level > 0 && cur.len() > 1;
+                let size = begun.then(|| cells::start(&source, &dag.clusters, &cur, GROWTH));
+                if let Some(size) = size.flatten() {
                     cur = take_back(&mut dag, cur, size);
+                    // Its clusters have other ids now.
+                    waited.clear();
+                    if again.is_none() {
+                        before = Some(Before::of(&dag, &cur, level));
+                    }
+                    in_cells = Some(InCells {
+                        cur: Vec::new(),
+                        size,
+                    });
                 }
             }
-            if let Some(size) = cells {
-                if cells::coarsest(
-                    size,
-                    2.0 * bounding_sphere(dag.vs.bounds.iter().copied())[3],
-                ) {
+            let across = 2.0 * bounding_sphere(dag.vs.bounds.iter().copied())[3];
+            let growing = in_cells
+                .as_mut()
+                .filter(|cells| !cells::coarsest(cells.size, across));
+            // What triangles may err by while cells grow: what is off by more than the next level's
+            // cells cannot join them ([`cells::fewer`]), and triangles would outrun them.
+            let mut most = f32::INFINITY;
+            if let Some(cells) = growing {
+                let attr = |v: u32| attr_of(&dag.vs, v);
+                let source = cells::Source {
+                    vs: &dag.vs,
+                    tris: &original,
+                    material: &material,
+                    attr: &attr,
+                };
+                // What cells are fewer for by now joins them.
+                let goes = cells::fewer(&source, &dag.clusters, &cur, cells.size);
+                let mut goes = goes.iter();
+                cur.retain(|&c| {
+                    let goes = goes.next() == Some(&true);
+                    if goes {
+                        cells.cur.push(c);
+                    }
+                    !goes
+                });
+                if cells.cur.len() > 1 {
+                    cells.cur = level_of_cells(
+                        &mut dag,
+                        std::mem::take(&mut cells.cur),
+                        level,
+                        &original,
+                        &material,
+                        mesh.attributes,
+                        cells.size,
+                        group_cap,
+                    );
+                }
+                cells.size *= cells::GROWTH;
+                most = cells.size;
+                done(Stage::Split);
+            }
+            settled |= cur.len() <= 1;
+            if settled {
+                if most.is_infinite() {
                     break;
                 }
-                cur = level_of_cells(
-                    &mut dag,
-                    cur,
-                    level,
-                    &original,
-                    &material,
-                    mesh.attributes,
-                    size,
-                    group_cap,
-                );
                 level += 1;
-                cells = Some(size * cells::GROWTH);
-                done(Stage::Split);
                 continue;
             }
             let groups = partition(&dag.vs, &cur, &dag.clusters, group_cap);
@@ -656,6 +698,7 @@ pub(crate) fn build_dag_observed(
                 .collect();
             let free = again.is_some_and(|from| level >= from);
             let mut relax = 1.0f32;
+            let limit_of = |r: f32, relax: f32| (GROWTH * r * relax).min(most);
             let (results, accepted) = loop {
                 let attr = |v: u32| attr_of(&dag.vs, v);
                 let attr_dyn: Option<&(dyn Fn(u32) -> Option<VertexAttr> + Sync)> =
@@ -668,7 +711,7 @@ pub(crate) fn build_dag_observed(
                             &dag.vs,
                             tris,
                             tris.len() * RATIO.0 / RATIO.1,
-                            GROWTH * r * relax,
+                            limit_of(r, relax),
                             whole,
                             free,
                             keep_cover || again.is_some(),
@@ -685,7 +728,7 @@ pub(crate) fn build_dag_observed(
                     .collect();
                 let exhausted = reference
                     .iter()
-                    .all(|&(r, diameter)| GROWTH * r * relax >= diameter);
+                    .all(|&(r, diameter)| limit_of(r, relax) >= diameter.min(most));
                 if accepted.iter().any(|&a| a) || exhausted {
                     break (results, accepted);
                 }
@@ -740,9 +783,11 @@ pub(crate) fn build_dag_observed(
                 }
             }
             if !accepted.iter().any(|&a| a) {
-                // Nothing simplifies at any error: the current clusters are the
-                // roots.
-                break;
+                // Nothing simplifies at any error, or not before the cells are larger: the
+                // current clusters are the roots, but for those that join the cells.
+                settled = most.is_infinite();
+                level += 1;
+                continue;
             }
 
             done(Stage::Simplify);
@@ -766,7 +811,7 @@ pub(crate) fn build_dag_observed(
                         &inputs[i],
                         result,
                         region,
-                        GROWTH * reference[i].0 * relax,
+                        limit_of(reference[i].0, relax),
                     )
                 };
                 results.par_iter().enumerate().map(of).collect()
@@ -1061,7 +1106,7 @@ pub(crate) fn build_dag_observed(
                 .map(|((m, &(r, _)), input)| {
                     input.iter().any(|t| dag.vs.kind(t.v[0]).outlined)
                         && m.as_ref().is_some_and(|m| {
-                            m.position.max(m.shading) > BEYOND * GROWTH * r * relax
+                            m.position.max(m.shading) > BEYOND * limit_of(r, relax)
                         })
                 })
                 .collect();
@@ -1074,9 +1119,14 @@ pub(crate) fn build_dag_observed(
                     *m = None;
                 }
             }
+            for m in &mut measured {
+                *m = m
+                    .take()
+                    .filter(|m| m.position.max(m.shading) <= BEYOND * most);
+            }
             done(Stage::Measure);
             let mut next: Vec<u32> = Vec::with_capacity(cur.len());
-            let limits = reference.iter().map(|&(r, _)| GROWTH * r * relax);
+            let limits = reference.iter().map(|&(r, _)| limit_of(r, relax));
             for (((((members, pieces), meas), (thinned, left_out)), sphere), limit) in groups
                 .into_iter()
                 .zip(parts)
@@ -1173,6 +1223,7 @@ pub(crate) fn build_dag_observed(
             level += 1;
         }
 
+        cur.extend(in_cells.take().into_iter().flat_map(|cells| cells.cur));
         // ── roots ──────────────────────────────────────────────────────────────
         for chunk in cur.chunks(ROOT_CHUNK) {
             let gid = dag.groups.len() as u32;
@@ -1203,7 +1254,6 @@ pub(crate) fn build_dag_observed(
         };
         (cur, level) = before.restore(&mut dag);
         waited.clear();
-        cells = None;
         again = Some(stalled.unwrap_or(level));
     }
     for c in &mut dag.clusters {

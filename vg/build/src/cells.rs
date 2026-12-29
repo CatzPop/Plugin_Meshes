@@ -8,8 +8,10 @@
 //! many cells behind each other are as dense as the leaves were.
 //!
 //! The error of a level is its cell size: measured against trees at 15 to 500 pixels, cells of
-//! a size look as far from the whole tree as triangles simplified to that error do. So a mesh
-//! goes on in cells from the level on where they are fewer ([`start`]), and never goes back.
+//! a size look as far from the whole tree as triangles simplified to that error do. So the loose
+//! pieces of a mesh go on in cells from the level on where they are fewer ([`start`]), and what
+//! else it has beside them, cluster by cluster, once it is thinner than a cell ([`fewer`]). What
+//! is in cells never goes back.
 //!
 //! One leaf in a cube stands for all of them, so neighbouring cells differ as leaves do, and
 //! their mean is the crown's; a mean of normals or colours in each cell would be neither.
@@ -75,13 +77,33 @@ pub(crate) fn loose(vs: &VertexStore, tris: &[[u32; 3]]) -> bool {
     2 * tris.iter().filter(|t| vs.kind(t[0]).small).count() > tris.len()
 }
 
-/// The size of cells with which a level of `triangles`, off by `error`, goes on as half as
-/// many; `None` while triangles do that with a smaller error (at `limit` cells' size).
-pub(crate) fn start(source: &Source, triangles: usize, error: f32, limit: f32) -> Option<f32> {
+/// What of the surface the clusters stand for, where all of it is loose pieces.
+fn loose_refs<'a>(source: &Source, cluster: &'a ClusterNode) -> Option<Vec<&'a u32>> {
+    let refs: Vec<&u32> = cluster.refs.iter().chain(&cluster.left_out).collect();
+    let small = |&&t: &&u32| source.vs.kind(source.tris[t as usize][0]).small;
+    refs.iter().all(small).then_some(refs)
+}
+
+/// The size of cells with which the loose pieces of level `cur` go on as half as many; `None`
+/// while triangles do that with a smaller error, `growth` times that of the level.
+pub(crate) fn start(
+    source: &Source,
+    clusters: &[ClusterNode],
+    cur: &[u32],
+    growth: f32,
+) -> Option<f32> {
+    let (loose, refs): (Vec<u32>, Vec<Vec<&u32>>) = cur
+        .par_iter()
+        .filter_map(|&c| loose_refs(source, &clusters[c as usize]).map(|refs| (c, refs)))
+        .unzip();
+    let triangles: usize = loose.iter().map(|&c| clusters[c as usize].tris.len()).sum();
+    let error = middle_error(&loose, clusters);
+    let limit = growth * error;
     let cells = |size: f32| -> usize {
-        let mut all: Vec<(u16, Cube)> = (0..source.tris.len() as u32)
-            .into_par_iter()
-            .map(|t| {
+        let mut all: Vec<(u16, Cube)> = refs
+            .par_iter()
+            .flatten_iter()
+            .map(|&&t| {
                 let p = source.corners(t);
                 let middle = scale(add(add(p[0], p[1]), p[2]), 1.0 / 3.0);
                 (source.material[t as usize], cube_of(middle, size))
@@ -102,6 +124,52 @@ pub(crate) fn start(source: &Source, triangles: usize, error: f32, limit: f32) -
         size *= std::f32::consts::FRAC_1_SQRT_2;
     }
     Some(size)
+}
+
+/// Which clusters of level `cur` go on in cells `size` large: those of which that makes no more
+/// than they have triangles, being loose pieces or thinner than a cell.
+///
+/// A leaf shares its cubes with others, so a crown goes at once. A twig runs through many alone,
+/// and stays the few triangles it is until it is hardly longer than a cell. A trunk wider than a
+/// cell has a straight edge, which a row of squares has not. One thinner than that is missed by
+/// as many pixels as triangles as it is as cells.
+///
+/// A plane crosses as many cubes as faces its shadows along the three axes cover together,
+/// however it is turned. Those of a strip `w` cells wide lie in `w + 1` cubes across on average,
+/// so it fills `w / (w + 1)` of each: half, where it is as wide as a cell.
+pub(crate) fn fewer(
+    source: &Source,
+    clusters: &[ClusterNode],
+    cur: &[u32],
+    size: f32,
+) -> Vec<bool> {
+    let cubes: Vec<Vec<(u16, Cube)>> = cur
+        .par_iter()
+        .map(|&c| {
+            let c = &clusters[c as usize];
+            if c.self_error > size {
+                return Vec::new();
+            }
+            let refs: Vec<u32> = c.refs.iter().chain(&c.left_out).copied().collect();
+            let cells = cells_of(source, &refs, size);
+            let filled: f32 = cells.iter().map(Cell::covers).sum();
+            if loose_refs(source, c).is_none() && 2.0 * filled > cells.len() as f32 {
+                return Vec::new();
+            }
+            cells.iter().map(|c| (c.material, c.cube)).collect()
+        })
+        .collect();
+    let mut shared: HashMap<(u16, Cube), u32> = HashMap::new();
+    for cube in cubes.iter().flatten() {
+        *shared.entry(*cube).or_default() += 1;
+    }
+    cur.par_iter()
+        .zip(&cubes)
+        .map(|(&c, own)| {
+            let cells: f32 = own.iter().map(|cube| 1.0 / shared[cube] as f32).sum();
+            !own.is_empty() && cells <= clusters[c as usize].tris.len() as f32
+        })
+        .collect()
 }
 
 /// Whether a mesh `across` large has levels of cells this large.
@@ -125,6 +193,12 @@ pub(crate) struct Cell {
 }
 
 impl Cell {
+    /// The faces its surface covers, along the three axes together.
+    fn covers(&self) -> f32 {
+        let all: u32 = self.seen.iter().map(|s| s.count_ones()).sum();
+        all as f32 / (POINTS * POINTS) as f32
+    }
+
     /// The share of the face its surface covers, the way it covers most: a trunk is as solid
     /// from the side as it is, though nothing of it is seen from above.
     fn cover(&self) -> f32 {
@@ -281,10 +355,10 @@ impl Picture {
     }
 }
 
-/// The covers with which the cells of a level hide as much of the mesh's [`views`] as its surface
-/// does: each [`Cell::cover`] `c` as `1 - (1 - c)^k`, with a `k` of its own that makes it right
-/// around the cell, then one for all that makes it right in sum.
-pub(crate) fn covers(source: &Source, level: &[&Cell], size: f32) -> Vec<f32> {
+/// The covers with which the cells of a level hide as much of the mesh's [`views`] as the surface
+/// `refs` they stand for does: each [`Cell::cover`] `c` as `1 - (1 - c)^k`, with a `k` of its own
+/// that makes it right around the cell, then one for all that makes it right in sum.
+pub(crate) fn covers(source: &Source, refs: &[u32], level: &[&Cell], size: f32) -> Vec<f32> {
     /// The logarithm of what a full cell lets through.
     const NOTHING: f32 = -64.0;
     /// Each round brings a cell as near as its neighbours allow; they settle in a few.
@@ -302,7 +376,7 @@ pub(crate) fn covers(source: &Source, level: &[&Cell], size: f32) -> Vec<f32> {
             let picture = Picture::of(source.vs.bounds, view, size);
             let row = picture.size[0];
             let mut hidden = vec![0u64; (row * picture.size[1]).div_ceil(64)];
-            for t in 0..source.tris.len() as u32 {
+            for &t in refs {
                 let q = source.corners(t).map(|p| picture.at(p, view));
                 let side = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| {
                     (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
@@ -595,7 +669,7 @@ pub(crate) fn place(vs: &mut VertexStore, laid: Vec<Laid>, size: f32) -> Vec<Pie
 }
 
 /// The error of the middle triangle of a level.
-pub(crate) fn middle_error(level: &[u32], clusters: &[ClusterNode]) -> f32 {
+fn middle_error(level: &[u32], clusters: &[ClusterNode]) -> f32 {
     let mut all: Vec<(f32, usize)> = level
         .iter()
         .map(|&c| {
