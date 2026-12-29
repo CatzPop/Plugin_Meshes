@@ -9,6 +9,8 @@
 //! What it scales with. CPU: the meshes that moved since the last frame.
 //! Memory: a matrix and the ancestors of each mesh held.
 
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
 use glam::{DMat4, DVec3};
 use pulsar_scene_model::attachments::ComponentOwner;
 use pulsar_scene_model::hierarchy_transform::world_matrix_of;
@@ -33,7 +35,7 @@ struct Place {
     /// `None` where nothing says where it is.
     matrix: Option<DMat4>,
     /// The frame it was last found in.
-    found: u64,
+    found: AtomicU64,
     /// How many hold it.
     holders: u32,
     chain: Chain,
@@ -41,7 +43,7 @@ struct Place {
 
 impl Place {
     fn find(&mut self, world: &World, frame: u64) {
-        self.found = frame;
+        *self.found.get_mut() = frame;
         let owner = self.chain.first();
         self.matrix = owner.and_then(|owner| world_matrix_of(world, *owner));
     }
@@ -90,15 +92,19 @@ impl MeshPlaces {
                     .filter(|mesh| self.places.contains_key(mesh)),
             );
             (self.rehung).extend(parents.iter().filter_map(below).flat_map(Below::meshes));
-            let moved = transforms.iter().filter_map(below).flat_map(Below::meshes);
-            for mesh in moved {
-                if let Some(place) = self.places.get_mut(mesh)
-                    && place.found != self.frame
-                {
-                    place.found = self.frame;
-                    self.moved.push(*mesh);
-                }
-            }
+            // A crowd's change is thousands of lookups all over memory.
+            let (places, frame) = (&self.places, self.frame);
+            let first = |mesh: &&Entity| {
+                let place = places.get(mesh);
+                place.is_some_and(|place| place.found.swap(frame, Relaxed) != frame)
+            };
+            self.moved.par_extend(
+                (transforms.par_iter().with_min_len(TOGETHER))
+                    .filter_map(below)
+                    .flat_map_iter(Below::meshes)
+                    .filter(first)
+                    .copied(),
+            );
             self.changes = transforms;
         }
         if !complete {
@@ -117,8 +123,7 @@ impl MeshPlaces {
             let mesh = self.rehung[at];
             self.hang(world, mesh);
             let place = self.places.get_mut(&mesh).expect("held");
-            if place.found != self.frame {
-                place.found = self.frame;
+            if std::mem::replace(place.found.get_mut(), self.frame) != self.frame {
                 self.moved.push(mesh);
             }
         }
@@ -130,7 +135,7 @@ impl MeshPlaces {
             }
         } else {
             (self.places.par_iter_mut().with_min_len(TOGETHER))
-                .filter(|(_, place)| place.found == frame)
+                .filter(|(_, place)| place.found.load(Relaxed) == frame)
                 .for_each(|(_, place)| place.find(world, frame));
         }
     }
@@ -143,7 +148,7 @@ impl MeshPlaces {
         }
         let place = Place {
             matrix: None,
-            found: 0,
+            found: AtomicU64::new(0),
             holders: 1,
             chain: Chain::new(),
         };
@@ -172,7 +177,7 @@ impl MeshPlaces {
     /// Where `mesh` is if that was found this frame: it moved, or is new.
     pub fn moved_to(&self, mesh: &Entity) -> Option<Option<DMat4>> {
         let place = self.places.get(mesh)?;
-        (place.found == self.frame).then_some(place.matrix)
+        (place.found.load(Relaxed) == self.frame).then_some(place.matrix)
     }
 
     /// The meshes held that moved since the frame before, once each.
