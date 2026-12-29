@@ -210,10 +210,11 @@ impl Bench {
                 plant_radius,
                 ..Default::default()
             },
-            &self.skins,
+            &mut self.skins,
             &SkinCacheFrame::default(),
             &mut encoder,
         );
+        self.rays.upload();
         self.rays
             .record(&mut encoder, &helio_core::FrameStats::new(&self.device));
         self.queue.submit([encoder.finish()]);
