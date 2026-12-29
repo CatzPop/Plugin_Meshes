@@ -65,6 +65,7 @@
 
 use std::sync::Arc;
 
+use helio_core::frame_values::COORDINATE_SPACES;
 use helio_core::graph::ports::{Buffer, Contract, Io, Opt, Port, PortDecl, Value};
 use helio_core::{
     DisplayPixels, PassContext, PassIo, PrepareContext, RenderGraph, RenderPass,
@@ -222,6 +223,8 @@ struct VgInputsPorts {
     materials: Port<Buffer>,
     /// The poses of skinned instances.
     poses: Port<Buffer>,
+    /// What places the rows of rigid frames.
+    spaces: Opt<Buffer>,
     out: Port<Value<VgCullInputsData>>,
 }
 
@@ -268,6 +271,7 @@ impl VgInputsPorts {
             tree,
             materials: io.scene(helio_mats::MATERIALS),
             poses: io.scene(helio_mesh_api::SKIN_POSES),
+            spaces: io.host_maybe(COORDINATE_SPACES.name, COORDINATE_SPACES),
             out: io.publish("cull_inputs_out", run_columns(run).inputs),
         }
     }
@@ -512,6 +516,7 @@ impl RenderPass for VgInputsPass {
             published_objects: published.as_ref().map(|p| p.objects.clone()),
             composed_parts: published.map(|p| p.composed_parts),
             poses,
+            spaces: buffer(self.ports.spaces),
             instance_count_words: count,
             stream,
             tree: tree.filter(|_| scene_rows != 0),

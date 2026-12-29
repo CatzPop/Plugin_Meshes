@@ -147,9 +147,9 @@ fn detect(@builtin(global_invocation_id) gid:vec3u) {
         if (inst.flags&INSTANCE_FLAG_SKINNED)!=0u && inst.mesh_id<arrayLength(&skin_cache_rows) {
             hash=(hash^skin_cache_rows[inst.mesh_id].pose)*16777619u;
         }
-        // Bounds are world-relative to the instance's coordinate space.
-        let center=(space*vec4f(inst.bounds.xyz,1)).xyz;
-        let radius=inst.bounds.w*max(length(space[0].xyz),max(length(space[1].xyz),length(space[2].xyz)));
+        let sphere=placed_sphere(space,inst.bounds);
+        let center=sphere.xyz;
+        let radius=sphere.w;
         lo=min(lo,center-vec3f(radius));hi=max(hi,center+vec3f(radius));
         // Listed whether it changed or not: a still caster a face reaches
         // must stay skinned.

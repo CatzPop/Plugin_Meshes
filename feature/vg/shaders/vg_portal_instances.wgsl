@@ -107,8 +107,8 @@ fn emit(row: u32, chain: GpuPortalChain) {
             object.normal_mat[c] = array<f32, 4>(turned.x, turned.y, turned.z, n[3]);
         }
         let b = object.bounds;
-        let center = (place * vec4<f32>(b[0], b[1], b[2], 1.0)).xyz;
-        object.bounds = array<f32, 4>(center.x, center.y, center.z, b[3]);
+        let sphere = placed_sphere(place, vec4<f32>(b[0], b[1], b[2], b[3]));
+        object.bounds = array<f32, 4>(sphere.x, sphere.y, sphere.z, sphere.w);
         // The space is folded into the transforms.
         object.flags = object.flags & ~(0xFFu << INSTANCE_COORDINATE_SPACE_SHIFT);
         out_objects[first_object + s] = object;
@@ -140,9 +140,8 @@ fn visit_leaf(node: VgBvhNode, volume: GpuPortalVolume, chain: GpuPortalChain) {
             continue;
         }
         let b = object.bounds;
-        let space = coordinate_spaces[slot];
-        let center = (space * vec4<f32>(b[0], b[1], b[2], 1.0)).xyz;
-        if portal_volume_holds_sphere(volume, center, b[3]) {
+        let sphere = placed_sphere(coordinate_spaces[slot], vec4<f32>(b[0], b[1], b[2], b[3]));
+        if portal_volume_holds_sphere(volume, sphere.xyz, sphere.w) {
             emit(row, chain);
         }
     }

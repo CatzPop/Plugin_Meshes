@@ -9,6 +9,7 @@ use bytemuck::{Pod, Zeroable};
 use helio_core::compile::Compiling;
 use helio_core::CommandRecorder;
 use helio_vg_format::{VgCullScope, VgMode};
+use wgpu::util::DeviceExt as _;
 
 use crate::{
     mode_bits, state, stats, FLAG_CURRENT_HIZ, FLAG_MASKED, FLAG_NO_ROOT_SHORTCUT, FLAG_STATS,
@@ -514,6 +515,9 @@ pub struct VgCullInputs<'a> {
     /// The pose table of the skinned instances (`helio_vg_format::skin`); `None` shows them at
     /// rest (a zero row is bound).
     pub poses: Option<&'a wgpu::Buffer>,
+    /// The frame's coordinate spaces (`helio_core::frame_values::COORDINATE_SPACES`), which place
+    /// what is in a rigid frame; `None`: every row is the frame's own.
+    pub spaces: Option<&'a wgpu::Buffer>,
     /// The run holds only an owner's instances, which the owner draws classic
     /// until the run's long pipelines landed: a stage whose pipelines did not
     /// starts them and draws nothing. Otherwise nothing else would draw these
@@ -546,6 +550,7 @@ pub struct VgCullInputsData {
     pub published_objects: Option<wgpu::Buffer>,
     pub composed_parts: Option<wgpu::Buffer>,
     pub poses: Option<wgpu::Buffer>,
+    pub spaces: Option<wgpu::Buffer>,
     pub classic_while_compiling: bool,
     pub instance_count_words: Option<wgpu::Buffer>,
 }
@@ -581,6 +586,7 @@ impl VgCullInputsData {
             published_objects: self.published_objects.as_ref(),
             composed_parts: self.composed_parts.as_ref(),
             poses: self.poses.as_ref(),
+            spaces: self.spaces.as_ref(),
             classic_while_compiling: self.classic_while_compiling,
             instance_count_words: self.instance_count_words.as_ref(),
         }
@@ -1096,6 +1102,8 @@ impl CullKernels {
         });
         // 28 the poses of skinned instances.
         entries0.push(storage_entry(28, true));
+        // 29 the frame's coordinate spaces.
+        entries0.push(storage_entry(29, true));
         // 27 the second pyramid.
         entries0.push(wgpu::BindGroupLayoutEntry {
             binding: 27,
@@ -1223,6 +1231,8 @@ pub struct VgCullCore {
     dummy_objects: wgpu::Buffer,
     /// Bound as `vg_composed_parts` of a run without composed instances.
     dummy_parts: wgpu::Buffer,
+    /// Bound as the coordinate spaces of a frame that has none.
+    no_spaces: wgpu::Buffer,
     /// Bound as the tree of a run without one (the shader declares the
     /// header's 128 bytes).
     dummy_tree: wgpu::Buffer,
@@ -1350,6 +1360,11 @@ impl VgCullCore {
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
+        let no_spaces = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("VgCull No Spaces"),
+            contents: bytemuck::bytes_of(&helio_vg_format::COORDINATE_SPACES_STAND_IN),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
         let history_words = (config.history_bits.next_power_of_two().max(1024)) / 32;
         let buffers = Arc::new(VgCullBuffers::new(
             device,
@@ -1389,6 +1404,7 @@ impl VgCullCore {
             dummy_buf,
             dummy_objects,
             dummy_parts,
+            no_spaces,
             dummy_tree: {
                 let tree = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("VgCull Empty Tree"),
@@ -2138,6 +2154,7 @@ impl VgCullCore {
         bufs.push(&b.contexts);
         bufs.push(&self.seed_buf);
         bufs.push(i.poses.unwrap_or(&self.dummy_buf));
+        bufs.push(i.spaces.unwrap_or(&self.no_spaces));
         let key: Vec<wgpu::Buffer> = bufs.iter().map(|b| (*b).clone()).collect();
         if let Some((k, v, a, bg)) = &self.bind_cache[slot] {
             if *k == key && v.as_ref() == hiz && a.as_ref() == aux {
@@ -2148,7 +2165,8 @@ impl VgCullCore {
         let aux_view = aux.unwrap_or(&self.dummy_view);
         let mut entries: Vec<wgpu::BindGroupEntry<'_>> = Vec::new();
         // bufs[0..15] = bindings 0..=14, then the pyramid (16), then
-        // bufs[15..24] = 18..=26, the second pyramid (27) and the poses (28).
+        // bufs[15..24] = 18..=26, the second pyramid (27), the poses (28) and
+        // the spaces (29).
         for (n, buf) in bufs.iter().enumerate().take(15) {
             entries.push(wgpu::BindGroupEntry {
                 binding: n as u32,

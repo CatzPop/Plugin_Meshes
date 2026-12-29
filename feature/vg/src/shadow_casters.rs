@@ -493,6 +493,7 @@ impl ClusterCasterDrawer for VgShadowCasters {
             published_objects: None,
             composed_parts: None,
             poses: frame.poses,
+            spaces: Some(frame.spaces),
             classic_while_compiling: false,
             instance_count_words: Some(&self.counts),
         };
@@ -521,6 +522,7 @@ impl ClusterCasterDrawer for VgShadowCasters {
                 objects: frame.objects,
                 contexts: &bins.contexts,
                 poses: frame.poses,
+                spaces: frame.spaces,
                 materials: frame.materials,
                 textures: frame.textures,
             },

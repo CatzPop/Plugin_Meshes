@@ -149,6 +149,9 @@ struct VgSeed {
 @group(0) @binding(27) var hiz_aux_tex: texture_2d<f32>;
 // Binding 28 (`vg_poses`, the poses of skinned instances) is declared by the
 // text of `helio_vg_format::skin`.
+// The frame's coordinate spaces: what is in a rigid frame has its row relative to
+// that frame (`row_space`).
+@group(0) @binding(29) var<storage, read> coordinate_spaces: array<mat4x4<f32>>;
 
 @group(1) @binding(0) var<uniform> rp: PhaseParams;
 
@@ -506,14 +509,25 @@ fn ctx_unpack(id: u32, c: VgInstanceContext) -> InstCtx {
     return ic;
 }
 
+// Takes what `row` holds (its transform, its bounds) to the frame: identity but for
+// what is in a rigid frame.
+fn row_space(row: StaticObjectRow) -> mat4x4<f32> {
+    return coordinate_spaces[instance_coordinate_space(row.flags)];
+}
+
+// The bounding sphere of `row` in the frame.
+fn row_sphere(row: StaticObjectRow) -> vec4<f32> {
+    let b = row.bounds;
+    return placed_sphere(row_space(row), vec4<f32>(b[0], b[1], b[2], b[3]));
+}
+
 fn inst_skinned(flags: u32) -> bool { return VGC_POSES && (flags & VG_INST_SKINNED) != 0u; }
 
 // The sphere that holds a skinned instance posed: its object row's bounds. Read
 // where it is asked for, and the pose too: held in `InstCtx` they would take
 // registers of every invocation, of scenes without a character too.
 fn posed_sphere(ic: InstCtx) -> vec4<f32> {
-    let b = vgc_object(ctx_instance(ic), 0u).bounds;
-    return vec4<f32>(b[0], b[1], b[2], b[3]);
+    return row_sphere(vgc_object(ctx_instance(ic), 0u));
 }
 
 // Where an error of the instance's asset stored for sphere `s` is projected: `s`
@@ -530,12 +544,12 @@ fn ctx_instance(ic: InstCtx) -> VgInstance {
     return VgInstance(ic.asset, ic.flags, ic.err_scale, ic.object_row);
 }
 
-// Resolves instance `inst` from its first object row: the one place the cull
-// reads an instance's transform. The instance job writes the result to
-// `vg_contexts`.
-fn ctx_resolve(inst: VgInstance, row: StaticObjectRow) -> VgInstanceContext {
+// Resolves instance `inst` from its first object row and that row's sphere: the
+// one place the cull reads an instance's transform, and places it in the frame.
+// The instance job writes the result to `vg_contexts`.
+fn ctx_resolve(inst: VgInstance, row: StaticObjectRow, sphere: vec4<f32>) -> VgInstanceContext {
     let t = row.transform;
-    let m = mat4x4<f32>(
+    let m = row_space(row) * mat4x4<f32>(
         vec4<f32>(t[0][0], t[0][1], t[0][2], t[0][3]),
         vec4<f32>(t[1][0], t[1][1], t[1][2], t[1][3]),
         vec4<f32>(t[2][0], t[2][1], t[2][2], t[2][3]),
@@ -562,8 +576,7 @@ fn ctx_resolve(inst: VgInstance, row: StaticObjectRow) -> VgInstanceContext {
     if (inst.flags & VG_INST_COMPOSED) != 0u && plant_error > 0.0 {
         tau = plant_error;
     }
-    let b = row.bounds;
-    c.tau = select(tau * budget_tau_scale(vec3<f32>(b[0], b[1], b[2]), b[3]), ROOT_ONLY_TAU,
+    c.tau = select(tau * budget_tau_scale(sphere.xyz, sphere.w), ROOT_ONLY_TAU,
         (inst.flags & VG_INST_FORCE_ROOT_ONLY) != 0u);
     return c;
 }
@@ -575,7 +588,7 @@ const VGC_BUDGET_KEEP_PX: f32 = 128.0;
 // This instance's share of `params.budget_scale`: all of it for an instance
 // small on screen, less the larger it is, so distant geometry gives way first.
 // One value per instance, so both sides of a refine decision agree.
-// `center`, `radius`: the instance's bounds (its object row's).
+// `center`, `radius`: the instance's bounds (`row_sphere`).
 fn budget_tau_scale(center: vec3<f32>, radius: f32) -> f32 {
     if params.budget_scale <= 1.0 { return 1.0; }
     let d = max(distance(center, cameras[view].position_near.xyz), cameras[view].position_near.w);
@@ -1720,13 +1733,13 @@ fn instance_context(id: u32) -> VgInstanceContext {
         if counted { report_add(VGC_RP_INSTANCES_NOT_READY, 1u); }
         return none;
     }
-    let b = row.bounds;
-    if impostor_draws(inst.flags, vec3<f32>(b[0], b[1], b[2]), b[3]) {
+    let sphere = row_sphere(row);
+    if impostor_draws(inst.flags, sphere.xyz, sphere.w) {
         if counted { report_add(VGC_RP_INSTANCES_IMPOSTOR, 1u); }
         return none;
     }
     if vg_asset_headers[inst.asset_slot].node_count == 0u { return none; }
-    return ctx_resolve(inst, row);
+    return ctx_resolve(inst, row, sphere);
 }
 
 // The whole-instance tests reject before any root cluster is loaded:

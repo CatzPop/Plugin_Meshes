@@ -390,6 +390,7 @@ fn record_phase(
         // The contexts the run's cull wrote this frame, when it publishes them.
         contexts: contexts.as_ref(),
         poses: inputs.poses,
+        spaces: inputs.spaces,
         hw_indirect: &cull.state,
         hw_indirect_offset: hw_offset,
         hw_ranges: &cull.state,

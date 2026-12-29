@@ -257,8 +257,8 @@
 //! # Required device limits
 //!
 //! The bind group has [`STORAGE_BUFFERS`] storage buffers (the material table,
-//! the composed object and part rows, the instance contexts, then the poses, are
-//! the last five) and two sampled textures, and every pipeline uses only it and a
+//! the composed object and part rows, the instance contexts, the poses, then the
+//! coordinate spaces, are the last six) and two sampled textures, and every pipeline uses only it and a
 //! uniform group; request `max_storage_buffers_per_shader_stage >=
 //! STORAGE_BUFFERS` (native adapters report far more, WebGPU defaults do not
 //! suffice; VG is off where unavailable).
@@ -486,7 +486,7 @@ impl TileValveSample {
 pub const INF_ERROR: f32 = 1.0e30;
 /// Storage buffers of the cull's bind group: what a device must allow a shader stage
 /// (`max_storage_buffers_per_shader_stage`) for virtual geometry to run.
-pub const STORAGE_BUFFERS: u32 = 23;
+pub const STORAGE_BUFFERS: u32 = 24;
 /// The default of [`VgCullConfig::min_instance_px`]: an instance that is not composed and whose
 /// whole bound is narrower on screen than this, at its nearest point, draws nothing. What it
 /// could add to the image is under one pixel.

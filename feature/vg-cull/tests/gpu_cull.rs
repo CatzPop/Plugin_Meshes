@@ -157,6 +157,8 @@ struct Resources {
     instance_count: u32,
     /// The scene's `materials` table; `Some` turns on alpha-mask routing.
     materials: Option<wgpu::Buffer>,
+    /// The frame's coordinate spaces, when a row names one.
+    spaces: Option<wgpu::Buffer>,
 }
 
 impl Resources {
@@ -186,6 +188,7 @@ impl Resources {
             published_objects: None,
             composed_parts: None,
             poses: None,
+            spaces: self.spaces.as_ref(),
             classic_while_compiling: false,
             first_seeded: self.instance_count,
             instance_count_words: None,
@@ -310,6 +313,7 @@ fn upload(g: &Gpu, s: &Scene) -> Resources {
         resident: s.resident.clone(),
         instance_count: n,
         materials: None,
+        spaces: None,
     }
 }
 
@@ -1183,6 +1187,61 @@ fn cone_cull_stays_for_rotated_uniform_scales() {
     }
 }
 
+/// What a rigid frame holds is culled where the frame places it: the same clusters, bins and page
+/// requests as the instances placed in the world, though their own rows stand far outside the view.
+#[test]
+fn a_rigid_frame_s_instances_are_culled_where_the_frame_is() {
+    let Some(g) = gpu() else {
+        return;
+    };
+    let s = scene(false);
+    // A quarter turn, twice the size and whole numbers: placing a row is exact.
+    let frame = glam::Mat4::from_cols(
+        glam::vec4(0.0, 0.0, -2.0, 0.0),
+        glam::vec4(0.0, 2.0, 0.0, 0.0),
+        glam::vec4(2.0, 0.0, 0.0, 0.0),
+        glam::vec4(70000.0, 300.0, -9000.0, 1.0),
+    );
+    let back = frame.inverse();
+    let mut rows = Vec::new();
+    for r in &s.instances {
+        let local = back * glam::Mat4::from_cols_array(&r.matrix);
+        assert_eq!((frame * local).to_cols_array(), r.matrix, "placed exactly");
+        let at = local.w_axis;
+        let mut row = object_row(local.to_cols_array(), [at.x, at.y, at.z, 150.0 * r.scale()]);
+        row[58] = helio_mesh_api::set_coordinate_space(0, 2);
+        rows.extend_from_slice(&row);
+    }
+    let world = upload(&g, &s);
+    let mut framed = upload(&g, &s);
+    framed.objects = buf(&g, "objects in a frame", &rows);
+    framed.spaces = Some(buf(
+        &g,
+        "spaces",
+        &[glam::Mat4::IDENTITY, glam::Mat4::IDENTITY, frame].map(|m| m.to_cols_array()),
+    ));
+    let cull = |r: &Resources| {
+        let mut core = VgCullCore::new(
+            &g.device,
+            VgCullConfig {
+                two_phase_occlusion: false,
+                initial_bin_capacity: 8192,
+                tau_px: 2.0,
+                ..Default::default()
+            },
+        );
+        set_camera(&g, r, [31.0, 0.0, 400.0]);
+        r.reset_feedback(&g);
+        begin(&g, &mut core, r);
+        run_phase(&g, &mut core, r, 0);
+        let (out, pages) = collect(&g, &core, r, 0);
+        (out.items, pages.into_iter().collect::<BTreeSet<u32>>())
+    };
+    let want = cull(&world);
+    assert!(!want.0.is_empty());
+    assert_eq!(cull(&framed), want);
+}
+
 #[test]
 fn instances_through_the_real_gcbvh_match_the_reference() {
     use helio_pass_vg_bvh::{BvhMode, VgBvhPass};
@@ -1208,6 +1267,7 @@ fn instances_through_the_real_gcbvh_match_the_reference() {
         &g.queue,
         &r.instances,
         &r.objects,
+        None,
         BvhMode::Rebuild,
     );
     r.bvh_nodes = bvh.nodes_buffer().clone();
@@ -1279,6 +1339,7 @@ fn redistributed_frontier_matches_reference_without_lost_or_duplicate_clusters()
         &g.queue,
         &r.instances,
         &r.objects,
+        None,
         BvhMode::Rebuild,
     );
     r.bvh_nodes = bvh.nodes_buffer().clone();
@@ -1363,6 +1424,7 @@ fn a_tree_of_any_size_is_entered_without_losing_or_repeating_an_instance() {
             &g.queue,
             &r.instances,
             &r.objects,
+            None,
             BvhMode::Rebuild,
         );
         r.bvh_nodes = bvh.nodes_buffer().clone();
@@ -1411,6 +1473,7 @@ fn two_phase_persistent_traversal_splits_the_cut_without_loss() {
         &g.queue,
         &r.instances,
         &r.objects,
+        None,
         BvhMode::Rebuild,
     );
     r.bvh_nodes = bvh.nodes_buffer().clone();

@@ -914,6 +914,14 @@ pub fn instance_context_wgsl(
     )
 }
 
+/// The matrices of a frame without coordinate spaces: its own (slot 0, identity) alone.
+pub const COORDINATE_SPACES_STAND_IN: [[f32; 4]; 4] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
 /// One [`GpuVgInstanceContext`], all zero (not written): what a pass binds as its contexts while
 /// the run's cull publishes none.
 pub fn instance_context_stand_in() -> [u8; std::mem::size_of::<GpuVgInstanceContext>()] {
@@ -992,7 +1000,8 @@ impl GpuVgInstance {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct GpuVgInstanceContext {
-    /// Rows of the instance's 3x4 affine model matrix.
+    /// Rows of the instance's 3x4 affine model matrix, in the frame (a rigid frame's member is
+    /// placed by its frame).
     pub model: [[f32; 4]; 3],
     /// The largest scale of the model's axes.
     pub scale: f32,

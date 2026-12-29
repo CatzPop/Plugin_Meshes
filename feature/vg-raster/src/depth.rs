@@ -34,6 +34,8 @@ pub struct VgDepthInputs<'a> {
     pub objects: &'a wgpu::Buffer,
     pub contexts: &'a wgpu::Buffer,
     pub poses: Option<&'a wgpu::Buffer>,
+    /// The frame's coordinate spaces.
+    pub spaces: &'a wgpu::Buffer,
     pub materials: &'a wgpu::Buffer,
     pub textures: helio_mats::MaterialTextureBindings<'a>,
 }
@@ -90,7 +92,7 @@ impl VgDepthRaster {
         let tiles = device.features().contains(wgpu::Features::CLIP_DISTANCES);
         let vertex = wgpu::ShaderStages::VERTEX;
         let fragment = wgpu::ShaderStages::FRAGMENT;
-        let entries: Vec<_> = (0..12)
+        let entries: Vec<_> = (0..13)
             .map(|b| match b {
                 6 => uniform_entry(b, vertex),
                 11 => wgpu::BindGroupLayoutEntry {
@@ -247,6 +249,7 @@ impl VgDepthRaster {
                             size: wgpu::BufferSize::new(TILES_BYTES),
                         }),
                     },
+                    bind(12, i.spaces),
                 ],
             },
         );
