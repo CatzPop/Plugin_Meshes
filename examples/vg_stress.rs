@@ -70,7 +70,6 @@ const VG_ASSET_READY: BufferKey = BufferKey::of("vg_asset_ready");
 /// Bytes of a `vg_asset_ready` row.
 const READY_ROW_BYTES: u64 = std::mem::size_of::<VgAssetReadyRow>() as u64;
 const CLASSIC_SUPPRESSED: BufferKey = BufferKey::of("classic_suppressed");
-const SCENE_OBJECTS_STRUCTURE: BufferKey = BufferKey::of("scene_objects_structure");
 const VG_FLAGS: u32 = INST_ENABLED | INST_SHADOW_CASTER | INST_LOD_SUPPRESS | INST_CONE_CULL;
 /// The demo presents the scanned assets together on one metre-based stress
 /// grid. Normalize their imported height to this scene height while
@@ -344,11 +343,11 @@ impl SceneDerivation for SceneVgDerivation {
                     Self::handle(&self.classic, 4, self.content_generation, self.buffer_epoch),
                 ),
                 (
-                    SCENE_OBJECTS_STRUCTURE,
+                    helio_mesh_api::OBJECTS_STRUCTURE.key(),
                     BufferHandle {
                         buffer: self.structure_marker.clone(),
                         epoch: 1,
-                        row_bytes: 16,
+                        row_bytes: 0,
                         content_generation: structure,
                     },
                 ),
