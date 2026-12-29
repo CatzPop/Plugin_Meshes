@@ -680,7 +680,6 @@ fn cull_settings(runtime: &VgRuntime) -> VgCullDynamic {
     VgCullDynamic {
         tau: DisplayPixels(runtime.drawn_tau_px()),
         prefetch_factor: s.prefetch_factor,
-        tile_density_limit: s.tile_density_limit,
         mode: s.mode,
         two_phase_occlusion: s.two_phase_occlusion,
         fit_surface_bins: s.fit_surface_bins,

@@ -5,7 +5,7 @@
 // Composed in Rust (see `shader_source()`): helio prelude, generated `VGC_*`
 // constants, vg_format.wgsl, helio-vg-stream bindings + helpers (binding 4..11),
 // helio-pass-vg-bvh `NODES_WGSL`, then this
-// vg_cull_bounds.wgsl and this file. Entry points: cs_tiles, cs_seed, cs_phase_init,
+// vg_cull_bounds.wgsl and this file. Entry points: cs_seed, cs_phase_init,
 // cs_traverse, cs_finalize. (`vg_cull_seed_live.wgsl` is a module of its own:
 // it sizes the seeding dispatch from the instances' producer's count.)
 //
@@ -22,8 +22,7 @@
 // The cut is per cluster group: a group is
 // refined when its projected error exceeds tau (a stable setting; no screen-wide
 // multiplier), with hysteresis (`group_refines`). The only thing that raises
-// the threshold is the per-tile overdraw valve (`tile_scale`), which acts on a
-// tile that exceeds `tile_limit` triangles per covered pixel and nowhere else.
+// the threshold is a bin that cannot hold the cut (`budget_scale`).
 // The cut stays coverage complete: a coarser parent replaces geometry, never drops it.
 
 struct CullParams {
@@ -39,21 +38,11 @@ struct CullParams {
     // Word offset in `state` of this frame's visibility/hysteresis marks (the
     // set being written; last frame's is `hist_ro[0 ..]`).
     hist_base: u32,
-    // Word offset in `hist_ro` of the copy of the tile block.
-    ro_tile_base: u32,
     flags: u32,
     max_groups: u32,
-    // Overdraw valve: triangles per covered pixel one tile may hold before its
-    // clusters are coarsened (0 = valve off).
-    tile_limit: f32,
     // Prefetch band: child pages are requested/touched while the projected
     // error exceeds tau / prefetch_k (>= 1).
     prefetch_k: f32,
-    // Tile grid of the screen (16x16 px tiles) and the word offset of its
-    // per-tile block in `state` (3 words per tile: triangles, area, scale).
-    tiles_x: u32,
-    tiles_y: u32,
-    tile_base: u32,
     // `ImpostorSwitch::pixels` of the view; 0 where no impostor drawer
     // follows.
     impostor_switch: f32,
@@ -77,6 +66,7 @@ struct CullParams {
     // Width of the level cross-fade as a share of tau (0: none, a level change is a step).
     // The visible buffer then holds each entry's fade word after its bins (`emit_store`).
     level_fade: f32,
+    pad_a: u32,
     pad_b: u32,
     pad_c: u32,
 }
@@ -115,8 +105,7 @@ struct VgSeed {
 @group(0) @binding(14) var<storage, read> vg_gcbvh_items: array<u32>;
 @group(0) @binding(16) var hiz_tex: texture_2d<f32>;
 // Counters, args and ranges, then this frame's visibility/hysteresis marks
-// (`hist_base`) and the per-tile block (`tile_base`): every word the cull
-// writes with atomics.
+// (`hist_base`): every word the cull writes with atomics.
 @group(0) @binding(18) var<storage, read_write> state: array<atomic<u32>>;
 // Two job queues of `queue_capacity` slots (2 words each): 0 is the early
 // phase's, 1 takes the early phase's deferred work and is the late phase's.
@@ -126,9 +115,8 @@ struct VgSeed {
 @group(0) @binding(19) var<storage, read_write> queues: array<atomic<u32>>;
 @group(0) @binding(20) var<storage, read_write> visible: array<vec2<u32>>;
 // What the traversal only reads, snapshotted from `state` before it starts
-// (`VgCullCore::record_phase`): last frame's marks at 0, the tile block (with
-// this frame's valve scales) at `ro_tile_base`. Plain loads, so they are served
-// from the L1 instead of an L2 atomic per job.
+// (`VgCullCore::record_phase`): last frame's marks. Plain loads, so they are
+// served from the L1 instead of an L2 atomic per job.
 @group(0) @binding(21) var<storage, read> hist_ro: array<u32>;
 // GpuMaterial rows (24 words each); read only when VGC_FLAG_MASKED is set.
 @group(0) @binding(22) var<storage, read> vgc_materials: array<u32>;
@@ -219,27 +207,14 @@ var<private> view: u32;
 // Emission staging (`emit_cluster`): the clusters a wave emits are collected
 // here and their bin slots reserved with one global atomic per bin per wave
 // (`emit_reserve` / `emit_commit` in `cs_traverse`), instead of one per
-// cluster. Entry: {instance, cluster slot, bin | rank << 3, triangles} and the
-// rectangle on screen (for the tile estimate). An emission past `EMIT_CAP` in one wave
-// reserves its slot directly.
+// cluster. Entry: {instance, cluster slot, bin | rank << 4, triangles}. An
+// emission past `EMIT_CAP` in one wave reserves its slot directly.
 const EMIT_CAP: u32 = 128u;
 var<workgroup> wg_emit: array<vec4<u32>, 128>;
-var<workgroup> wg_emit_rect: array<vec4<f32>, 128>;
 var<workgroup> wg_emit_fade: array<u32, 128>;
 var<workgroup> wg_emit_n: atomic<u32>;
 var<workgroup> wg_bin_n: array<atomic<u32>, VGC_BIN_COUNT>;
 var<workgroup> wg_bin_base: array<u32, VGC_BIN_COUNT>;
-
-// Tile-estimate aggregation (`tile_add`): a small open-addressed table of
-// tiles touched this wave, summed in workgroup memory and added to `state`
-// once per tile per wave (`tile_flush`). Integer sums of the same rounded
-// contributions, so the estimate is bit-identical to per-cluster atomics.
-const TILE_SLOTS: u32 = 64u;
-const TILE_PROBES: u32 = 4u;
-const TILE_EMPTY: u32 = 0xffffffffu;
-var<workgroup> wg_tile_key: array<atomic<u32>, 64>;
-var<workgroup> wg_tile_tris: array<atomic<u32>, 64>;
-var<workgroup> wg_tile_area: array<atomic<u32>, 64>;
 
 // ── Small helpers ──────────────────────────────────────────────────────────
 
@@ -807,174 +782,6 @@ fn defer_job(job: vec2<u32>) -> bool {
     return true;
 }
 
-// ── Per-tile density: the overdraw valve ───────────────────────────────────
-//
-// `state` carries, after the marks, `VGC_TILE_WORDS` words per 16x16 tile
-// (`VGC_TW_*` offsets): the triangles and the covered area the clusters emitted
-// last frame estimate into the tile (fixed point), the valve's coarsening scale
-// `g >= 1` (f32 bits; 0 reads as 1), and the valve's own state (the density a
-// parked tile holds at, the last step; see `cs_tiles`). `cs_tiles` turns the estimate into
-// the scale and clears it; the traversal reads the scales from the `hist_ro`
-// copy taken after `cs_tiles`; `emit_cluster` adds to the estimate.
-
-// The widest footprint the valve reads or feeds, in pixels: a cluster larger
-// than that cannot make a tile hot (at most 128 triangles over 4+ tiles).
-const TILE_MAX_PX: f32 = 64.0;
-
-struct Footprint {
-    ok: bool,
-    // The rectangle on the screen, in pixels (low corner, high corner).
-    rect: vec4<f32>,
-    // The tiles it covers.
-    lo: vec2<i32>,
-    hi: vec2<i32>,
-}
-
-// The 16x16 tiles a rectangle (pixels) covers. `ok` is false for one that is
-// empty, off screen or wider than `TILE_MAX_PX`. A smaller one than a pixel
-// counts as a pixel.
-fn rect_footprint(rect: vec4<f32>) -> Footprint {
-    var f: Footprint;
-    f.ok = false;
-    if params.tiles_x == 0u || params.tiles_y == 0u { return f; }
-    let size = rect.zw - rect.xy;
-    if !all(size >= vec2<f32>(0.0)) || any(size > vec2<f32>(TILE_MAX_PX)) { return f; }
-    let centre = (rect.xy + rect.zw) * 0.5;
-    let half = max(size * 0.5, vec2<f32>(0.5));
-    let lo = centre - half;
-    let hi = centre + half;
-    let screen = vec2<f32>(f32(params.screen_width), f32(params.screen_height));
-    if any(hi <= vec2<f32>(0.0)) || any(lo >= screen) { return f; }
-    let tmax = vec2<i32>(i32(params.tiles_x) - 1, i32(params.tiles_y) - 1);
-    f.rect = vec4<f32>(lo, hi);
-    f.lo = clamp(vec2<i32>(floor(lo / f32(VGC_TILE))), vec2<i32>(0), tmax);
-    f.hi = clamp(vec2<i32>(floor(hi / f32(VGC_TILE))), vec2<i32>(0), tmax);
-    f.ok = true;
-    return f;
-}
-
-// The tiles of a group's sphere (the threshold's side of the valve): of its
-// disc at the centre's depth, the same for every cluster that shares it.
-fn tile_footprint(cw: vec3<f32>, rw: f32) -> Footprint {
-    var f: Footprint;
-    f.ok = false;
-    let clip = cameras[view].view_proj * vec4<f32>(cw, 1.0);
-    if clip.w <= 0.0 { return f; }
-    let d = max(view_depth_of(cw), cameras[view].position_near.w);
-    let r = vec2<f32>(rw * cameras[view].proj[1][1] * 0.5 * f32(params.screen_height) / d);
-    let px = helio_ndc_to_uv(clip.xy / clip.w) * vec2<f32>(f32(params.screen_width), f32(params.screen_height));
-    return rect_footprint(vec4<f32>(px - r, px + r));
-}
-
-// A bound's rectangle on the screen in pixels; an empty one (`rect_footprint`
-// ignores it) when it has none.
-fn bound_px(b: VgBound) -> vec4<f32> {
-    let r = bound_rect(b, cameras[view].view_proj);
-    if !r.ok { return vec4<f32>(1.0, 1.0, 0.0, 0.0); }
-    let screen = vec2<f32>(f32(params.screen_width), f32(params.screen_height));
-    return vec4<f32>(r.lo * screen, r.hi * screen);
-}
-
-fn tile_word(t: u32, w: u32) -> u32 { return params.tile_base + t * VGC_TILE_WORDS + w; }
-
-// This frame's valve scale of tile `t`, from the read-only copy.
-fn tile_scale_of(t: u32) -> f32 {
-    return bitcast<f32>(hist_ro[params.ro_tile_base + t * VGC_TILE_WORDS + VGC_TW_SCALE]);
-}
-
-// The valve's coarsening scale for a sphere: the largest scale of the tiles it
-// covers (1 when none is over the limit, or the valve is off).
-fn tile_scale(cw: vec3<f32>, rw: f32) -> f32 {
-    if params.tile_limit <= 0.0 { return 1.0; }
-    let f = tile_footprint(cw, rw);
-    if !f.ok { return 1.0; }
-    var g = 1.0;
-    for (var y = f.lo.y; y <= f.hi.y; y++) {
-        for (var x = f.lo.x; x <= f.hi.x; x++) {
-            let t = u32(y) * params.tiles_x + u32(x);
-            g = max(g, tile_scale_of(t));
-        }
-    }
-    // The valve acts: a narrower scope would coarsen what the full one does not.
-    if g > 1.0 { statx_add(VGC_STATX_VALVE_ACTED); }
-    return g;
-}
-
-// The smallest scale of the tiles a sphere covers. A hierarchy node may stop
-// the descent at this scale and stay coverage complete: every cluster below it
-// lies inside the node's sphere, so its own scale (the largest over its tiles,
-// a subset of the node's) is never smaller. Where the node's tiles are all
-// saturated (a distant tree: a few pixels, one tile) the whole subtree is
-// skipped; a node straddling an unsaturated tile still descends.
-fn tile_scale_min(cw: vec3<f32>, rw: f32) -> f32 {
-    if params.tile_limit <= 0.0 { return 1.0; }
-    let f = tile_footprint(cw, rw);
-    if !f.ok { return 1.0; }
-    var g = VGC_TILE_SCALE_MAX;
-    for (var y = f.lo.y; y <= f.hi.y; y++) {
-        for (var x = f.lo.x; x <= f.hi.x; x++) {
-            let t = u32(y) * params.tiles_x + u32(x);
-            g = min(g, tile_scale_of(t));
-        }
-    }
-    if g > 1.0 { statx_add(VGC_STATX_VALVE_ACTED); }
-    return max(g, 1.0);
-}
-
-// Adds an emitted cluster's triangles to the tiles its rectangle covers (each
-// by its share of it), and as covered area the ellipse inside the rectangle.
-fn tile_accumulate(rect: vec4<f32>, tris: u32) {
-    let f = rect_footprint(rect);
-    if !f.ok { return; }
-    let size = f.rect.zw - f.rect.xy;
-    let area = size.x * size.y;
-    let covered = area * 0.78539816;
-    let tile = f32(VGC_TILE);
-    for (var y = f.lo.y; y <= f.hi.y; y++) {
-        let ty = f32(y) * tile;
-        let oy = max(min(f.rect.w, ty + tile) - max(f.rect.y, ty), 0.0);
-        for (var x = f.lo.x; x <= f.hi.x; x++) {
-            let tx = f32(x) * tile;
-            let ox = max(min(f.rect.z, tx + tile) - max(f.rect.x, tx), 0.0);
-            let share = ox * oy / area;
-            let t = u32(y) * params.tiles_x + u32(x);
-            tile_add(t, u32(f32(tris) * share * VGC_TILE_FIXED + 0.5), u32(covered * share * VGC_TILE_FIXED + 0.5));
-        }
-    }
-}
-
-// Adds to tile `t`'s estimate through the wave's tile table; straight to
-// `state` when its probe window is taken by other tiles. A spuriously failed
-// compare-exchange only moves on to the next slot: any split of a tile's sum
-// between slots and `state` adds up to the same total.
-fn tile_add(t: u32, tris_fx: u32, area_fx: u32) {
-    if (tris_fx | area_fx) == 0u { return; }
-    let h = (t * 0x9e3779b1u) >> 26u;
-    for (var p = 0u; p < TILE_PROBES; p++) {
-        let s = (h + p) & (TILE_SLOTS - 1u);
-        let r = atomicCompareExchangeWeak(&wg_tile_key[s], TILE_EMPTY, t);
-        if r.exchanged || r.old_value == t {
-            atomicAdd(&wg_tile_tris[s], tris_fx);
-            atomicAdd(&wg_tile_area[s], area_fx);
-            return;
-        }
-    }
-    atomicAdd(&state[tile_word(t, VGC_TW_TRIANGLES)], tris_fx);
-    atomicAdd(&state[tile_word(t, VGC_TW_AREA)], area_fx);
-}
-
-// One slot of the tile table to `state`, emptied for the next wave. Called by
-// thread `s` after the wave's last `tile_add` (behind a barrier).
-fn tile_flush(s: u32) {
-    let t = atomicLoad(&wg_tile_key[s]);
-    if t == TILE_EMPTY { return; }
-    let a = atomicExchange(&wg_tile_tris[s], 0u);
-    let b = atomicExchange(&wg_tile_area[s], 0u);
-    if a != 0u { atomicAdd(&state[tile_word(t, VGC_TW_TRIANGLES)], a); }
-    if b != 0u { atomicAdd(&state[tile_word(t, VGC_TW_AREA)], b); }
-    atomicStore(&wg_tile_key[s], TILE_EMPTY);
-}
-
 // ── Group refinement (the cut's one decision) ──────────────────────────────
 
 // Whether the group with object-space sphere `sph` and error `err` (projected
@@ -1089,21 +896,20 @@ fn surface_bin(bin: u32, triangles: u32, mflags: u32) -> u32 {
 // Stages an emitted cluster for the wave's bin reservation (`emit_reserve`,
 // `emit_commit`). The stage slot is taken before the bin rank, so a cluster
 // that finds the stage full holds no rank and every reserved slot is written.
-fn emit_cluster(inst: u32, slot: u32, bin: u32, triangles: u32, rect: vec4<f32>, fade: u32) {
+fn emit_cluster(inst: u32, slot: u32, bin: u32, triangles: u32, fade: u32) {
     let e = atomicAdd(&wg_emit_n, 1u);
     if e < EMIT_CAP {
         let rank = atomicAdd(&wg_bin_n[bin], 1u);
         wg_emit[e] = vec4<u32>(inst, slot, bin | (rank << 4u), triangles);
-        wg_emit_rect[e] = rect;
         wg_emit_fade[e] = fade;
         return;
     }
-    emit_store(bin, atomicAdd(&state[VGC_ST_BINS + bin], 1u), inst, slot, triangles, rect, fade);
+    emit_store(bin, atomicAdd(&state[VGC_ST_BINS + bin], 1u), inst, slot, triangles, fade);
 }
 
 // Writes a cluster to entry `k` of its bin (counted as overflow past the
 // capacity: the bin counter keeps the attempted count for growth).
-fn emit_store(bin: u32, k: u32, inst: u32, slot: u32, triangles: u32, rect: vec4<f32>, fade: u32) {
+fn emit_store(bin: u32, k: u32, inst: u32, slot: u32, triangles: u32, fade: u32) {
     if k >= params.bin_capacity {
         stat_add(VGC_STAT_VISIBLE_OVERFLOW);
         return;
@@ -1116,7 +922,6 @@ fn emit_store(bin: u32, k: u32, inst: u32, slot: u32, triangles: u32, rect: vec4
     }
     // The selected triangle count is kept even when the other counters are off.
     p_stats[VGC_STAT_TRIANGLES] += triangles;
-    tile_accumulate(rect, triangles);
     stat_add(VGC_STAT_EMITTED);
 }
 
@@ -1135,7 +940,7 @@ fn emit_commit(lid: u32) {
     for (var e = lid; e < staged; e += WG) {
         let s = wg_emit[e];
         let bin = s.z & 15u;
-        emit_store(bin, wg_bin_base[bin] + (s.z >> 4u), s.x, s.y, s.w, wg_emit_rect[e], wg_emit_fade[e]);
+        emit_store(bin, wg_bin_base[bin] + (s.z >> 4u), s.x, s.y, s.w, wg_emit_fade[e]);
     }
 }
 
@@ -1289,25 +1094,17 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
     var kids_resident = true;
     var self_refined = false;
     let leaf = (c.flags & VGC_CLUSTER_FLAG_LEAF) != 0u;
-    // The valve scale is >= 1 and only raises the threshold, so below the
-    // unscaled hold threshold neither the refine decision, the prefetch test nor
-    // the cross-fade can depend on it: the footprint is not computed there.
-    var scale_s = 1.0;
-    if !leaf && (s_px > ic.tau * params.tau_hold || s_px * params.prefetch_k > ic.tau) {
-        scale_s = tile_scale(cw, rw);
-    }
-    let tau_s = ic.tau * scale_s;
     if !leaf && c.group_id != VG_NODE_INVALID {
         let gref = vg_group_refs[vg_group_ref_base(ic.asset) + c.group_id];
         let child_page = vg_global_page(ic.asset, gref);
         kids_resident = vg_page_resident(child_page);
-        self_refined = group_refines(ic.key, c.sphere, c.self_error, s_px, tau_s);
+        self_refined = group_refines(ic.key, c.sphere, c.self_error, s_px, ic.tau);
         // Streaming demand: the children's page, worth the error shown without
         // them. Below the threshold but within `prefetch_k` of it that is a
         // prefetch; inside the hysteresis band it is one the cut needs.
-        if s_px * params.prefetch_k > tau_s {
+        if s_px * params.prefetch_k > ic.tau {
             if may_ask(cs, ic, c.self_error) {
-                vg_want_page(child_page, select(min(s_px / tau_s, 1.0), max(s_px / tau_s, 1.001), self_refined));
+                vg_want_page(child_page, select(min(s_px / ic.tau, 1.0), max(s_px / ic.tau, 1.001), self_refined));
             } else {
                 vg_leave_page_out(child_page);
             }
@@ -1321,16 +1118,14 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
         // The finer side's share of this cluster's own group, and of the group that replaces it.
         var lo = 0u;
         if !leaf && kids_resident && c.self_error > 0.0 {
-            lo = select(level_share(s_px, tau_s), VGC_FADE_ONE, c.self_error >= INF_ERR);
+            lo = select(level_share(s_px, ic.tau), VGC_FADE_ONE, c.self_error >= INF_ERR);
         }
         var hi = VGC_FADE_ONE;
         if c.parent_error < INF_ERR {
             let pw = (ic.m * vec4<f32>(c.parent_sphere.xyz, 1.0)).xyz;
             let prw = c.parent_sphere.w * ic.scale;
             let p_px = proj_err(c.parent_error * (ic.err_scale * ic.scale), pw, prw);
-            var tau_p = ic.tau;
-            if p_px > ic.tau { tau_p = ic.tau * tile_scale(pw, prw); }
-            hi = select(0u, level_share(p_px, tau_p), c.parent_error > 0.0);
+            hi = select(0u, level_share(p_px, ic.tau), c.parent_error > 0.0);
         }
         draw = lo < hi;
         fade = lo | (hi << 16u);
@@ -1401,8 +1196,8 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
         return;
     }
     // A composed cluster none of whose parts is drawn this frame leaves here,
-    // before the depth pyramid is sampled for it and before a bin, the raster
-    // and the tile estimate see it: at density d about 1 - d of them.
+    // before the depth pyramid is sampled for it and before a bin and the raster
+    // see it: at density d about 1 - d of them.
     if composed && !composed_draws(ic, c.flags, first) {
         statx_add(VGC_STATX_CLUSTERS_THINNED);
         if report_on() { report_add(VGC_RP_CLUSTERS_THINNED, 1u); }
@@ -1433,40 +1228,15 @@ fn try_cluster(inst: u32, cs: u32, ic: InstCtx) {
         statx_add(VGC_STATX_COARSER);
         view_mark(VGC_STATX_VIEWS_COARSER);
     }
-    emit_cluster(inst, cs, bin, triangles, bound_px(b), fade);
+    emit_cluster(inst, cs, bin, triangles, fade);
 }
 
 // Whether the group `c` was simplified into is refined: `c` is too fine to be
 // replaced by its parent.
 fn parent_refines(c: VgCluster, ic: InstCtx) -> bool {
     let sphere = error_sphere(ic, c.parent_sphere);
-    let pw = sphere.xyz;
-    let prw = sphere.w;
-    let p_px = proj_err(c.parent_error * (ic.err_scale * ic.scale), pw, prw);
-    var scale_p = 1.0;
-    if p_px > ic.tau * params.tau_hold { scale_p = tile_scale(pw, prw); }
-    return group_refines(ic.key, c.parent_sphere, c.parent_error, p_px, ic.tau * scale_p);
-}
-
-// The largest valve scale a cluster inside `b` can have (`tile_scale` of its own
-// sphere, whose disc is inside b's rectangle). Not looked up where the rectangle
-// is wider than two of the widest footprints the valve reads: the most it can be.
-fn tile_scale_within(b: VgBound) -> f32 {
-    if params.tile_limit <= 0.0 || params.tiles_x == 0u || params.tiles_y == 0u { return 1.0; }
-    let rect = bound_px(b);
-    let size = rect.zw - rect.xy;
-    if !all(size >= vec2<f32>(0.0)) || any(size > vec2<f32>(2.0 * TILE_MAX_PX)) { return VGC_TILE_SCALE_MAX; }
-    // A footprint counts as a pixel at least, half of it past the disc's centre.
-    let last = vec2<i32>(i32(params.tiles_x) - 1, i32(params.tiles_y) - 1);
-    let lo = clamp(vec2<i32>(floor((rect.xy - 0.5) / f32(VGC_TILE))), vec2<i32>(0), last);
-    let hi = clamp(vec2<i32>(floor((rect.zw + 0.5) / f32(VGC_TILE))), vec2<i32>(0), last);
-    var g = 1.0;
-    for (var y = lo.y; y <= hi.y; y++) {
-        for (var x = lo.x; x <= hi.x; x++) {
-            g = max(g, tile_scale_of(u32(y) * params.tiles_x + u32(x)));
-        }
-    }
-    return g;
+    let p_px = proj_err(c.parent_error * (ic.err_scale * ic.scale), sphere.xyz, sphere.w);
+    return group_refines(ic.key, c.parent_sphere, c.parent_error, p_px, ic.tau);
 }
 
 fn finer_page(g: ptr<function, VgGroupRef>, i: u32) -> u32 {
@@ -1486,9 +1256,7 @@ fn group_too_coarse(gref: VgGroupRef, c: VgCluster, ic: InstCtx) -> bool {
     let sphere = error_sphere(ic, c.parent_sphere);
     let b = bound_sphere(sphere.xyz, sphere.w);
     let px = proj_err(err, b.c, -b.r);
-    if !(px > ic.tau) { return false; }
-    let tau = ic.tau * tile_scale_within(b);
-    if !(px > tau * (1.0 + params.level_fade)) { return false; }
+    if !(px > ic.tau * (1.0 + params.level_fade)) { return false; }
     var g = gref;
     let base = vg_page_base(ic.asset);
     for (var i = 0u; i < 2u * VG_FINER_PAGE_WORDS; i++) {
@@ -1497,7 +1265,7 @@ fn group_too_coarse(gref: VgGroupRef, c: VgCluster, ic: InstCtx) -> bool {
         if !vg_page_resident(base + page) { return false; }
     }
     let asks = may_ask_within(b, ic);
-    let ratio = proj_err(err, b.c, b.r) / tau;
+    let ratio = proj_err(err, b.c, b.r) / ic.tau;
     for (var i = 0u; i < 2u * VG_FINER_PAGE_WORDS; i++) {
         let page = finer_page(&g, i);
         if page == VG_NO_FINER_PAGE { break; }
@@ -1796,11 +1564,8 @@ fn node_subject(parent: u32, slot: u32, ic: InstCtx) -> Subject {
     // smallest threshold a group below may be held at (hysteresis).
     let mpe = vg_nodes[parent].max_parent_error[slot];
     let mpe_px = proj_err(mpe * ic.err_scale * ic.scale, cw, rw);
-    // `tile_scale_min` is >= 1: at the unscaled threshold the node is pruned
-    // whatever the valve says, so the footprint is only read above it.
-    let hold_px = ic.tau * params.tau_hold;
     let forced = forced_level_of(ic.flags) != 0u;
-    if !forced && (mpe_px <= hold_px || mpe_px <= hold_px * tile_scale_min(cw, rw)) {
+    if !forced && mpe_px <= ic.tau * params.tau_hold {
         stat_add(VGC_STAT_CULLED_SSE);
         return s;
     }
@@ -1923,61 +1688,6 @@ fn process_job(job: vec2<u32>) {
 }
 
 // ── Entry points ───────────────────────────────────────────────────────────
-
-// ── Tile pass ───────────────────────────────────────────────────────────────
-// One thread per 16x16 tile, before traversal: turns last frame's emitted-triangle
-// estimate into the overdraw valve's scale for this frame and clears the estimate.
-//
-// The valve is a slow integrator with a dead band: a tile over
-// `tile_limit * (1 + VGC_TILE_BAND)` triangles per covered pixel coarsens by
-// `VGC_TILE_STEP_UP` per frame (up to `VGC_TILE_SCALE_MAX`), a tile under
-// `tile_limit / (1 + VGC_TILE_BAND)` relaxes by `VGC_TILE_STEP_DOWN`, and in
-// between it holds.
-//
-// The cut is discrete: one group swapping can move a tile's density across the
-// whole band (a cliff), and then no scale puts the tile inside it, so the law
-// alone cycles (coarsen, fall under the band, relax, climb over it). A
-// coarsening step cannot cross the band on a continuous density (see
-// `TILE_STEP_UP`), so a tile that falls under the band right after one has
-// found a cliff: it parks at that scale (`VGC_TW_PARK` = the density it parked
-// at) and holds while its density stays within the band's ratio of that. A
-// content change (camera, streaming, edits) beyond it releases the park.
-@compute @workgroup_size(64)
-fn cs_tiles(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let t = gid.x;
-    if t >= params.tiles_x * params.tiles_y { return; }
-    let tris = f32(atomicExchange(&state[tile_word(t, VGC_TW_TRIANGLES)], 0u)) / VGC_TILE_FIXED;
-    let area = f32(atomicExchange(&state[tile_word(t, VGC_TW_AREA)], 0u)) / VGC_TILE_FIXED;
-    var g = max(bitcast<f32>(atomicLoad(&state[tile_word(t, VGC_TW_SCALE)])), 1.0);
-    var park = bitcast<f32>(atomicLoad(&state[tile_word(t, VGC_TW_PARK)]));
-    let last = atomicLoad(&state[tile_word(t, VGC_TW_STEP)]);
-    var step = VGC_TILE_STEP_HOLD;
-    if params.tile_limit > 0.0 {
-        let d = tris / max(min(area, f32(VGC_TILE * VGC_TILE)), 1.0);
-        let hi = params.tile_limit * (1.0 + VGC_TILE_BAND);
-        let lo = params.tile_limit / (1.0 + VGC_TILE_BAND);
-        if park > 0.0 && (d > hi || d > park * (1.0 + VGC_TILE_BAND) || d < park / (1.0 + VGC_TILE_BAND)) {
-            park = 0.0;
-        }
-        if park > 0.0 {
-            // Parked: hold.
-        } else if d > hi {
-            g = min(g * VGC_TILE_STEP_UP, VGC_TILE_SCALE_MAX);
-            step = VGC_TILE_STEP_COARSEN;
-        } else if d < lo && last == VGC_TILE_STEP_COARSEN {
-            park = max(d, 1.0e-6);
-        } else if d < lo {
-            g = max(g * VGC_TILE_STEP_DOWN, 1.0);
-            step = VGC_TILE_STEP_RELAX;
-        }
-    } else {
-        g = 1.0;
-        park = 0.0;
-    }
-    atomicStore(&state[tile_word(t, VGC_TW_SCALE)], bitcast<u32>(g));
-    atomicStore(&state[tile_word(t, VGC_TW_PARK)], bitcast<u32>(park));
-    atomicStore(&state[tile_word(t, VGC_TW_STEP)], step);
-}
 
 // The levels of the instance tree the traversal starts below: a path a thread
 // (`WG` = 1 << 6). The smallest queue holds them all (256 entries, `VgCullCore`).
@@ -2150,8 +1860,7 @@ fn wave_plan(q: u32, holding: ptr<function, bool>, idle: ptr<function, u32>, wor
 // a branch it cannot prove uniform, and after the data-dependent `break` it
 // can prove nothing. The wave's emissions ride on the same barriers: bin slots
 // are reserved (one global atomic per bin) after the jobs ran, written in the
-// next section, and the tile table flushed and the staging reset in the last,
-// before the next wave can emit.
+// next section, and the staging reset in the last, before the next wave can emit.
 @compute @workgroup_size(64)
 fn cs_traverse(@builtin(local_invocation_index) lid: u32) {
     view = lid / 5u;
@@ -2166,11 +1875,6 @@ fn cs_traverse(@builtin(local_invocation_index) lid: u32) {
         atomicStore(&wg_emit_n, 0u);
     }
     if lid < VGC_BIN_COUNT { atomicStore(&wg_bin_n[lid], 0u); }
-    if lid < TILE_SLOTS {
-        atomicStore(&wg_tile_key[lid], TILE_EMPTY);
-        atomicStore(&wg_tile_tris[lid], 0u);
-        atomicStore(&wg_tile_area[lid], 0u);
-    }
     let q = rp.phase;
     var holding = false;
     var idle = 0u;
@@ -2217,7 +1921,6 @@ fn cs_traverse(@builtin(local_invocation_index) lid: u32) {
         workgroupBarrier();
         if lid == 0u { atomicStore(&wg_emit_n, 0u); }
         if lid < VGC_BIN_COUNT { atomicStore(&wg_bin_n[lid], 0u); }
-        if lid < TILE_SLOTS { tile_flush(lid); }
     }
     if lid == 0u && (params.flags & VGC_FLAG_STATS) != 0u && rp.phase == 0u {
         p_statx[VGC_STATX_WAVES_WORKED] = worked;

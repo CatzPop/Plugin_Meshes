@@ -20,7 +20,6 @@ mod vg_stress_cook;
 mod vg_stress_loading;
 /// Self-provisioning of the scan meshes (shared with `build.rs`).
 mod vg_stress_prep;
-mod vg_stress_valve;
 mod vg_stress_data {
     pub mod dims;
     pub mod forest;
@@ -517,22 +516,6 @@ fn main() {
         }
         return;
     }
-    if let Some(dir) = vg_stress_valve::check_requested(&args) {
-        match vg_stress_valve::check_dir(&dir) {
-            Ok((report, passed)) => {
-                print!("{report}");
-                if !passed {
-                    eprintln!("[Valve check] FAILED: {}", dir.display());
-                    std::process::exit(1);
-                }
-            }
-            Err(e) => {
-                eprintln!("[Valve check] {e}");
-                std::process::exit(1);
-            }
-        }
-        return;
-    }
     if prepare_requested() {
         return prepare();
     }
@@ -687,11 +670,6 @@ impl ApplicationHandler for App {
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or_else(|| runtime.settings().page_budget_mb);
-        let tile_density_limit = std::env::var("VG_STRESS_TILE_DENSITY")
-            .ok()
-            .and_then(|v| v.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .unwrap_or_else(|| runtime.settings().tile_density_limit);
         let crowded_error = std::env::var("VG_STRESS_PLANT_DETAIL")
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
@@ -713,7 +691,6 @@ impl ApplicationHandler for App {
             tau_px: tau,
             mode,
             page_budget_mb,
-            tile_density_limit,
             crowded_error,
             sw_edge_px,
             sw_edge_masked_px,
