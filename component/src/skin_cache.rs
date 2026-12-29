@@ -383,9 +383,6 @@ struct Known {
     told: (f32, u32),
     /// Its mesh is due another level of detail.
     level_due: bool,
-    /// The shared pose it showed in frame `shown_in`.
-    shown: u64,
-    shown_in: u64,
     /// Its component changed and it is not posed from it yet (it was not
     /// wanted, or its mesh was not mirrored).
     pending: bool,
@@ -405,6 +402,133 @@ struct Victims {
     idle: Vec<(u32, Entity)>,
     /// Only their shadow shows: taken for a visible instance alone.
     shadow: Vec<Entity>,
+}
+
+/// What [`SkinCache::look`] found for [`SkinCache::skin`].
+struct Looked {
+    out: SkinCacheFrame,
+    /// Those whose component changed.
+    dirty: Vec<Entity>,
+    wants: Wants,
+}
+
+/// What a frame wants of the instances looked at.
+#[derive(Default)]
+struct Wants {
+    /// To be posed, and whether from a pose that is stale: seen, and with only
+    /// their shadow seen.
+    visible: Vec<(Entity, bool)>,
+    shadowed: Vec<(Entity, bool)>,
+    /// Those that give their range back.
+    evict: Vec<Entity>,
+    victims: Victims,
+    sharing: Vec<Sharing>,
+    /// Those that show a shared pose no more.
+    ended: Vec<Entity>,
+    clustered: Vec<Wanted>,
+    /// Those due another level of detail.
+    levels: Vec<Entity>,
+    /// Instances only a shadow could show, and the entries the shadow cull
+    /// lists (one a section of every skinned instance).
+    out_of_view: u32,
+    listed: u32,
+}
+
+/// What it takes to look at an instance.
+struct Look<'a> {
+    world: &'a World,
+    places: &'a MeshPlaces,
+    sight: Option<&'a Sight>,
+    now: u32,
+    clusters: bool,
+    reached: &'a HashSet<u32>,
+    entries: &'a EntityMap<Entry>,
+    follows: &'a EntityMap<Follow>,
+}
+
+impl Wants {
+    /// Look at `entity`, and add what the frame wants of it.
+    fn add(&mut self, look: &Look<'_>, entity: Entity, known: &mut Known) {
+        known.look(look.world, look.places, look.sight, entity, look.now);
+        let seen = known.seen;
+        if look.sight.is_some() {
+            self.listed += known.sections;
+        }
+        if std::mem::take(&mut known.level_due) {
+            self.levels.push(entity);
+        }
+        let casts = !seen && look.reached.contains(&entity.index());
+        self.out_of_view += u32::from(!seen && !known.idle);
+        // Without a mesh there is nothing to pose.
+        let shown = look.world.get::<ShownShared>(entity).filter(|_| known.mesh);
+        if seen && known.clusters && look.clusters {
+            self.clustered.push(Wanted {
+                entity,
+                shares: shown.is_some(),
+            });
+        }
+        if let Some(ShownShared(pose)) = shown {
+            if seen || casts {
+                self.sharing.push(Sharing {
+                    entity,
+                    seen,
+                    key: (known.geometry, pose.id()),
+                });
+            }
+            // One of its own again starts where it is.
+            known.pending = true;
+            known.missed = true;
+            known.idle = false;
+            known.unwanted = 0;
+            return;
+        }
+        if look.follows.contains_key(&entity) {
+            self.ended.push(entity);
+        }
+        let resident = look.entries.contains_key(&entity);
+        if seen || casts {
+            known.unwanted = 0;
+            if casts && resident {
+                self.victims.shadow.push(entity);
+            }
+            if known.pending || (!known.idle && !resident) {
+                let item = (entity, known.missed && resident);
+                if seen {
+                    self.visible.push(item);
+                } else {
+                    self.shadowed.push(item);
+                }
+                known.pending = false;
+                known.missed = false;
+            }
+        } else {
+            known.missed |= known.pending;
+            known.unwanted = known.unwanted.saturating_add(1);
+            if resident {
+                if known.unwanted > EVICT_FRAMES {
+                    self.evict.push(entity);
+                } else {
+                    self.victims.idle.push((known.unwanted, entity));
+                }
+            }
+        }
+    }
+
+    /// These and `more`, in that order.
+    fn and(mut self, more: Self) -> Self {
+        self.visible.extend(more.visible);
+        self.shadowed.extend(more.shadowed);
+        self.evict.extend(more.evict);
+        self.victims.idle.extend(more.victims.idle);
+        self.victims.shadow.extend(more.victims.shadow);
+        self.sharing.extend(more.sharing);
+        self.ended.extend(more.ended);
+        self.clustered.extend(more.clustered);
+        self.levels.extend(more.levels);
+        self.out_of_view += more.out_of_view;
+        self.listed += more.listed;
+        self
+    }
 }
 
 /// Where the reach buffer's readback is.
@@ -480,6 +604,7 @@ pub struct SkinCache {
     reach_entries: u32,
     reach_staging: Option<wgpu::Buffer>,
     reach_read: ReachRead,
+    looked: Option<Looked>,
     /// Whether the head asks the shadow cull.
     reach_asked: bool,
     /// Instance rows the last answer found on a shadow face.
@@ -609,6 +734,7 @@ impl SkinCache {
             reach_entries: 1,
             reach_staging: None,
             reach_read: ReachRead::Idle,
+            looked: None,
             reach_asked: false,
             reached: HashSet::default(),
             vertex_limit: u32::MAX,
@@ -721,12 +847,7 @@ impl SkinCache {
     }
 
     /// Bring the cache up to date with `world` (after the GPU mirror's
-    /// flush): skin the instances whose pose changed into `encoder`, settle
-    /// those posed last frame and not this one. With a `view`, only the
-    /// instances it frames or traces, or whose shadow the last
-    /// reach answer found are skinned: one posed while unwanted is skinned the frame it is wanted again (with no motion that
-    /// frame: its previous pose is stale), and one unwanted for
-    /// [`EVICT_FRAMES`] gives its range back. Without one every instance is.
+    /// flush): [`Self::look`] and [`Self::skin`] in one.
     pub fn update(
         &mut self,
         world: &World,
@@ -734,16 +855,36 @@ impl SkinCache {
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
     ) -> SkinCacheFrame {
+        self.look(world, view);
+        self.skin(world, queue, encoder)
+    }
+
+    /// Whether a crowd is held: [`Self::look`] takes a while.
+    pub fn holds_crowd(&self) -> bool {
+        self.known.len() > LOOKED_TOGETHER
+    }
+
+    /// Whether [`Self::look`] was called and [`Self::skin`] not since.
+    pub fn has_looked(&self) -> bool {
+        self.looked.is_some()
+    }
+
+    /// Find what the frame wants of the cache: what changed in `world`, where
+    /// everyone is and how large they look. It reads nothing of the GPU mirror,
+    /// so it may run beside its flush.
+    ///
+    /// With a `view`, only the instances it frames or traces, or whose shadow the
+    /// last reach answer found are skinned: one posed while unwanted is skinned
+    /// the frame it is wanted again (with no motion that frame: its previous pose
+    /// is stale), and one unwanted for [`EVICT_FRAMES`] gives its range back.
+    /// Without one every instance is.
+    pub fn look(&mut self, world: &World, view: Option<&SkinView>) {
         self.frame += 1;
-        self.updated = 0;
-        self.vertices = 0;
-        self.jobs.clear();
-        self.joints.clear();
+        self.looked = None;
+        if world.gpu_mirror().is_none() {
+            return;
+        }
         let mut out = SkinCacheFrame::default();
-        let Some(mirror) = world.gpu_mirror() else {
-            return out;
-        };
-        let store = mirror.store();
         self.read_reach();
         self.places.update(world);
         let mut dirty = Vec::new();
@@ -813,95 +954,65 @@ impl SkinCache {
             known.pending = true;
             known.idle = false;
         }
-        for (entity, ShownShared(pose)) in world.query::<&ShownShared>() {
-            if let Some(known) = self.known.get_mut(&entity) {
-                (known.shown, known.shown_in) = (pose.id(), self.frame);
-            }
-        }
         // Which instances the frame wants: every one it knows, a sphere test
-        // each (a skinned instance costs its animation's CPU a frame anyway).
-        let mut visible = Vec::new();
-        let mut shadowed = Vec::new();
-        let mut evict = Vec::new();
-        let mut victims = Victims::default();
-        // Instances only a shadow could show, and the entries the shadow cull
-        // lists (one a section of every skinned instance).
-        let (mut out_of_view, mut listed) = (0u32, 0u32);
-        let mut sharing = Vec::new();
-        let mut ended = Vec::new();
-        let mut clustered = Vec::new();
-        // Where each is and how large, on every core: a crowd is thousands.
-        let (sight, places) = (view.map(Sight::of), &self.places);
-        let now = crate::components::now();
-        (self.known.par_iter_mut().with_min_len(LOOKED_TOGETHER))
-            .for_each(|(entity, known)| known.look(world, places, sight.as_ref(), *entity, now));
-        let mut levels_due = Vec::new();
-        for (entity, known) in self.known.iter_mut() {
-            let seen = known.seen;
-            if sight.is_some() {
-                listed += known.sections;
-            }
-            if std::mem::take(&mut known.level_due) {
-                levels_due.push(*entity);
-            }
-            let casts = !seen && self.reached.contains(&entity.index());
-            out_of_view += u32::from(!seen && !known.idle);
-            // Without a mesh there is nothing to pose.
-            let shares = known.mesh && known.shown_in == self.frame;
-            if seen && known.clusters && self.clusters {
-                let shown = || Some(&world.get::<ShownShared>(*entity)?.0);
-                clustered.push(Wanted {
-                    entity: *entity,
-                    shared: shares.then(shown).flatten(),
-                });
-            }
-            if shares {
-                if seen || casts {
-                    sharing.push(Sharing {
-                        entity: *entity,
-                        seen,
-                        key: (known.geometry, known.shown),
-                    });
-                }
-                // One of its own again starts where it is.
-                known.pending = true;
-                known.missed = true;
-                known.idle = false;
-                known.unwanted = 0;
-                continue;
-            }
-            if self.follows.contains_key(entity) {
-                ended.push(*entity);
-            }
-            let resident = self.entries.contains_key(entity);
-            if seen || casts {
-                known.unwanted = 0;
-                if casts && resident {
-                    victims.shadow.push(*entity);
-                }
-                if known.pending || (!known.idle && !resident) {
-                    let item = (*entity, known.missed && resident);
-                    if seen {
-                        visible.push(item);
-                    } else {
-                        shadowed.push(item);
-                    }
-                    known.pending = false;
-                    known.missed = false;
-                }
-            } else {
-                known.missed |= known.pending;
-                known.unwanted = known.unwanted.saturating_add(1);
-                if resident {
-                    if known.unwanted > EVICT_FRAMES {
-                        evict.push(*entity);
-                    } else {
-                        victims.idle.push((known.unwanted, *entity));
-                    }
-                }
-            }
-        }
-        crate::components::ask_for_levels(world, levels_due);
+        // each (a skinned instance costs its animation's CPU a frame anyway), on
+        // every core: a crowd is thousands.
+        let sight = view.map(Sight::of);
+        let look = Look {
+            world,
+            places: &self.places,
+            sight: sight.as_ref(),
+            now: crate::components::now(),
+            clusters: self.clusters,
+            reached: &self.reached,
+            entries: &self.entries,
+            follows: &self.follows,
+        };
+        let wants: Vec<Wants> = (self.known.par_iter_mut())
+            .fold_chunks(LOOKED_TOGETHER, Wants::default, |mut wants, one| {
+                wants.add(&look, *one.0, one.1);
+                wants
+            })
+            .collect();
+        let mut wants = wants.into_iter().fold(Wants::default(), Wants::and);
+        crate::components::ask_for_levels(world, std::mem::take(&mut wants.levels));
+        self.looked = Some(Looked { out, dirty, wants });
+    }
+
+    /// Skin what the last [`Self::look`] found wanted, the instances whose pose
+    /// changed, into `encoder`, after the GPU mirror's flush; settle those posed
+    /// last frame and not this one.
+    pub fn skin(
+        &mut self,
+        world: &World,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> SkinCacheFrame {
+        self.updated = 0;
+        self.vertices = 0;
+        self.jobs.clear();
+        self.joints.clear();
+        let (Some(looked), Some(mirror)) = (self.looked.take(), world.gpu_mirror()) else {
+            return SkinCacheFrame::default();
+        };
+        let store = mirror.store();
+        let Looked {
+            mut out,
+            dirty,
+            wants,
+        } = looked;
+        let Wants {
+            visible,
+            shadowed,
+            mut evict,
+            mut victims,
+            mut sharing,
+            ended,
+            clustered,
+            out_of_view,
+            listed,
+            levels: _,
+        } = wants;
         // Who shows a shared pose gives back the range of its own.
         let shares = sharing.iter().map(|s| s.entity);
         let own = shares.filter(|entity| self.entries.contains_key(entity));
