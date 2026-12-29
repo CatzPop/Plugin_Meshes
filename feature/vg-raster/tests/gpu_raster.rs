@@ -158,15 +158,17 @@ fn scene() -> Scene {
 /// Cluster A in surface family `hw_family`, seen from behind when `behind`.
 fn scene_of(hw_family: usize, behind: bool) -> Scene {
     let mut pool = PagePool::default();
-    // A: HW cluster, 4x4 grid (32 tris) at z = -2, nonzero offsets keep pixel
-    // centers off triangle edges. At z=-2 with a 90 deg fov, ndc = x / 2.
-    let (p, mut t) = grid(-1.013, -0.987, 2.0, -2.0, 4);
+    // A: HW cluster, 4x4 grid (32 tris) at z = -2, offsets, here and
+    // below, that keep every pixel centre off the triangles' edges, the diagonals too
+    // (x + y at a corner is no whole number of pixels): a vertex rounded the other way
+    // moves no centre across one. At z=-2 with a 90 deg fov, ndc = x / 2.
+    let (p, mut t) = grid(-1.013, -0.981, 2.0, -2.0, 4);
     if behind {
         t.iter_mut().for_each(|t| t.swap(1, 2));
     }
     pool.push(&p, &t, 0, 0);
     // B: SW cluster, 8x8 grid (128 tris) of ~1.5 px triangles at z = -1.
-    let (p, t) = grid(-0.4017, -0.3983, 0.8, -1.0, 8);
+    let (p, t) = grid(-0.4017, -0.3943, 0.8, -1.0, 8);
     pool.push(&p, &t, 0, 0);
     // C: SW cluster overlapping B, farther (z = -1.5): loses where B covers.
     let (p, t) = grid(-0.3011, -0.2989, 1.0, -1.5, 8);
@@ -653,7 +655,7 @@ fn walking_spans_draws_what_testing_every_pixel_draws() {
     };
     let mut s = scene();
     let mut pool = PagePool::default();
-    let (p, t) = grid(-1.013, -0.987, 2.0, -2.0, 4);
+    let (p, t) = grid(-1.013, -0.981, 2.0, -2.0, 4);
     pool.push(&p, &t, 0, 0);
     // Four clusters of 42 loose triangles, 1 to 60 pixels across (z = -1: ndc = x).
     for _ in 0..4 {

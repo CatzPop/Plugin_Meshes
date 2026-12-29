@@ -105,7 +105,10 @@ fn sphere_asset() -> Vec<u8> {
     let mut attrs = Vec::new();
     for v in 0..pos.len() as u32 {
         for k in 0..16u32 {
-            attrs.push((v.wrapping_mul(31).wrapping_add(k * 17) & 0xff) as u8);
+            // The normal's and the tangent's bytes are signed, and no packer writes -128: a backend
+            // may give it as -128 / 127.
+            let byte = (v.wrapping_mul(31).wrapping_add(k * 17) & 0xff) as u8;
+            attrs.push(if k < 8 && byte == 0x80 { 0x81 } else { byte });
         }
     }
     let mats = vec![0u32; idx.len() / 3];

@@ -197,9 +197,10 @@ fn draw(g: &Gpu, setup: Setup) -> Drawn {
     let mut pool = PagePool::default();
     // Cluster 0: two 4x4 grids (64 triangles), the hardware raster; cluster 1: two 2x2 grids,
     // the software raster. Both bundle part rows 0 (left) and setup.right (right).
-    let (p, t, parts) = two_parts(0.1, 4, setup.right);
+    // No edge of a triangle, the diagonals too, runs through a pixel's centre.
+    let (p, t, parts) = two_parts(0.11, 4, setup.right);
     pool.push_with_parts(&p, &t, 0, 0, 0, &parts);
-    let (p, t, parts) = two_parts(-0.8, 2, setup.right);
+    let (p, t, parts) = two_parts(-0.79, 2, setup.right);
     pool.push_with_parts(&p, &t, 0, 0, 0, &parts);
     let built = pool.build();
 
