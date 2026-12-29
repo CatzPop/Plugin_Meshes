@@ -1310,7 +1310,7 @@ impl Capture {
         let Phase::Shot(run) = &mut self.phase else {
             return false;
         };
-        let (frame_now, settle_now, frames_now) = (run.frame, run.settle, run.frames);
+        let (frame_now, settle_now) = (run.frame, run.settle);
         let pose = shot.camera.pose(frame_now);
         let pose = self.lensed(s, &shot, pose, size);
         let total_settle = if frame_now == 0 { settle_now } else { 2 };
