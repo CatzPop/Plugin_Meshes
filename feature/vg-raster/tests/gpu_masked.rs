@@ -793,17 +793,21 @@ fn software_masked_discards_checker_holes() {
 /// A volume cell at pixel (x, y) from the picture's upper left corner, two units ahead, where a
 /// unit is 16 pixels.
 fn cell(x: f32, y: f32, cover: f32, normal_z: f32, uv: [f32; 2]) -> ([f32; 3], [u8; 16]) {
+    (
+        [(x - 32.0) / 16.0, (32.0 - y) / 16.0, -2.0],
+        cell_look(Vec3::Z * normal_z, cover, uv),
+    )
+}
+
+fn cell_look(normal: Vec3, cover: f32, uv: [f32; 2]) -> [u8; 16] {
     let look = helio_vg_format::VertexAttr {
-        normal: [0.0, 0.0, normal_z],
+        normal: normal.to_array(),
         tangent: [1.0, 0.0, 0.0],
         bitangent_sign: 1.0,
         uv0: uv,
         uv1: [0.0; 2],
     };
-    (
-        [(x - 32.0) / 16.0, (32.0 - y) / 16.0, -2.0],
-        helio_vg_format::cell_record(&look, cover),
-    )
+    helio_vg_format::cell_record(&look, cover)
 }
 
 /// What each pixel shows of cells `pixels` large in both rasters, which must agree: the cell of
@@ -879,28 +883,40 @@ fn a_full_cell_is_the_square_around_it() {
     }
 }
 
-/// A cell keeps as many of its pixels as its cover says: of 16 by 16 the dither has every one of
-/// its 256 steps once, so the count is the share of them, and one off at most (the cover is
-/// stored in 255 steps).
+/// A cell keeps as many of its pixels as its cover says, and more or fewer as its leaf is turned:
+/// a leaf at 60 degrees shows half of itself, as leaves do on average, so its cell shows its
+/// cover. One facing the eye shows twice that, and one seen on edge nothing, as far as the square
+/// has room for the first: what a cell more than half full cannot gain it does not lose either.
+///
+/// Of 16 by 16 pixels the dither has every one of its 256 steps once, so the count is the share of
+/// them: one off at most by the cover, which is stored in 255 steps, and by the normal, in steps of
+/// 1/127 each way, as much as that changes the cosine.
 #[test]
-fn a_cell_keeps_the_share_it_covers() {
+fn a_cell_keeps_the_share_its_leaf_shows() {
     let _lock = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let Some(g) = gpu() else { return };
     let material = material_resources(&g, false, true);
-    for cover in [0.02f32, 0.25, 0.5, 0.73, 0.98] {
-        let kept = cells_drawn(
-            &g,
-            &material,
-            &[cell(24.0, 24.0, cover, 1.0, [0.0; 2])],
-            16.0,
-        )
-        .iter()
-        .flatten()
-        .count() as f32;
-        assert!(
-            (kept - cover * 256.0).abs() <= 1.5,
-            "{cover}: {kept} of 256"
-        );
+    for cover in [0.02f32, 0.25, 0.5, 0.73, 0.98, 1.0] {
+        let room = cover.min(1.0 - cover);
+        for (cosine, want) in [(1.0f32, cover + room), (0.5, cover), (0.0, cover - room)] {
+            for front in [1.0, -1.0] {
+                let mut leaf = cell(24.0, 24.0, cover, 1.0, [0.0; 2]);
+                let to_eye = -Vec3::from(leaf.0).normalize();
+                let edge = to_eye.cross(Vec3::Y).normalize();
+                let normal = front * (cosine * to_eye + (1.0 - cosine * cosine).sqrt() * edge);
+                leaf.1 = cell_look(normal, cover, [0.0; 2]);
+                let kept = cells_drawn(&g, &material, &[leaf], 16.0)
+                    .iter()
+                    .flatten()
+                    .count();
+                let off = 1.5 + 256.0 * room * 2.0 * 3.0f32.sqrt() / 127.0;
+                assert!(
+                    (kept as f32 - want * 256.0).abs() <= off,
+                    "cover {cover}, cosine {cosine}, {front}: {kept} of 256, not {}",
+                    want * 256.0
+                );
+            }
+        }
     }
 }
 

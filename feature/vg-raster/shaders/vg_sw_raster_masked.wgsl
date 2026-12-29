@@ -162,7 +162,7 @@ fn sw_raster_masked_main(
             // The share of pixels the triangle's thinned part, or the cell, keeps.
             var keep = VG_COMPOSED_KEEP_ALL;
             if (cells) {
-                keep = vg_cell_keep(cs, h, ix.x);
+                keep = vg_cell_keep(cs, h, m, ix.x);
             } else {
                 keep = vg_part_keep(ctx, cs, cl, m, ix.x);
             }

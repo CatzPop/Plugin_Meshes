@@ -27,12 +27,25 @@ fn vg_cell_surface(cluster_slot: u32, p: VgdPos, v: u32) -> vec4<f32> {
     return vec4<f32>(unpack4x8snorm(word).xyz, f32(word >> 24u) / 255.0);
 }
 
-// Whether the surface of asset-space normal `n` placed by `m` turns its front along `toward`
-// (to the eye). A cell has no winding to say so.
-fn vg_cell_fronts(n: vec3<f32>, m: mat4x4<f32>, toward: vec3<f32>) -> bool {
+// How far the surface of asset-space normal `n` placed by `m` turns its front along `toward` (to
+// the eye): the cosine between the two. A cell has no winding to say so.
+fn vg_cell_turned(n: vec3<f32>, m: mat4x4<f32>, toward: vec3<f32>) -> f32 {
     // The determinant times the inverse transpose.
-    let turned = cross(m[1].xyz, m[2].xyz) * n.x + cross(m[2].xyz, m[0].xyz) * n.y + cross(m[0].xyz, m[1].xyz) * n.z;
-    return (dot(turned, toward) > 0.0) == (dot(cross(m[0].xyz, m[1].xyz), m[2].xyz) > 0.0);
+    let normal = cross(m[1].xyz, m[2].xyz) * n.x + cross(m[2].xyz, m[0].xyz) * n.y + cross(m[0].xyz, m[1].xyz) * n.z;
+    let along = dot(normalize(normal), normalize(toward));
+    return select(-along, along, dot(cross(m[0].xyz, m[1].xyz), m[2].xyz) > 0.0);
+}
+
+// The share of its square that a cell of `cover` covers for a view its leaf is `turned` to.
+//
+// A flat leaf shows as much of its area as that cosine says, half on average, so its cell covers
+// up to twice its cover, or nothing where the leaf is seen on edge. Drawn alike from everywhere,
+// the leaves on edge, which the light behind the eye misses and the light before it finds, would
+// count as much as those that hide them. A cell that is more than half full has room for the rest
+// of its square only and gives up as much, so its cover stays right on average and a full one is
+// always full.
+fn vg_cell_seen(cover: f32, turned: f32) -> f32 {
+    return cover + min(cover, 1.0 - cover) * (2.0 * abs(turned) - 1.0);
 }
 
 // From `p` to the eye, or against the view's direction where every pixel looks along it.

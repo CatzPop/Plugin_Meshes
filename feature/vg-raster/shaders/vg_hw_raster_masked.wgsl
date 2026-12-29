@@ -82,7 +82,7 @@ fn hw_masked_vertex(vi: u32, ii: u32) -> MVsOut {
         out.pos += vec4<f32>(out.square * vg_cell_reach(cl, m), 0.0, 0.0);
         out.id = vg_vis_pack(ii, tri);
         out.instance = vis.instance;
-        out.keep = vg_cell_keep(cs, h, v);
+        out.keep = vg_cell_keep(cs, h, m, v);
         out.fade = vg_level_fade(ii);
         out.world = world.xyz;
         out.uv = vga_uv0(cs, h, v);

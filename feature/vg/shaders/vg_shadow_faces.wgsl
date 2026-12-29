@@ -53,7 +53,8 @@ fn meet(a: vec4<f32>, b: vec4<f32>, c: vec4<f32>) -> vec3<f32> {
 
 // The cull reads of a camera: `view_proj` (what is in the view), the depth of
 // `view` and the scale of `proj` (how large an error is), and the eye and the
-// near plane, where the nearest of a bound is held. The matrix is the face's
+// near plane, where the nearest of a bound is held. The raster reads the way to the
+// eye, for how far a volume cell's leaf is turned to it. The matrix is the face's
 // own, bit for bit, so clusters land where every other caster does.
 @compute @workgroup_size(VG_INST_VIEWS)
 fn cs_faces(@builtin(local_invocation_index) view: u32) {

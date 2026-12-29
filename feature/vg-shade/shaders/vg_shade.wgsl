@@ -272,7 +272,7 @@ fn vg_shade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_inde
     let reversed = (row_flags & VGS_OBJ_REVERSED) != 0u;
     var front: bool;
     if cells {
-        front = vg_cell_fronts(a0.normal, space * transform, vg_toward_eye(cam.view, cam.proj, cam.position_near.xyz, w0)) != reversed;
+        front = (vg_cell_turned(a0.normal, space * transform, vg_toward_eye(cam.view, cam.proj, cam.position_near.xyz, w0)) > 0.0) != reversed;
     } else {
         front = vgs_front_facing(c0, c1, c2, vgs_transform_mirrored(transform, cam.view_info.y) != reversed);
     }

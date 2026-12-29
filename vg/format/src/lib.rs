@@ -543,7 +543,7 @@ pub fn cell_record(attr: &VertexAttr, cover: f32) -> [u8; ATTR_STRIDE as usize] 
     out
 }
 
-/// The share of its square a cell covers.
+/// The share of its square a cell covers, on average over the ways it is seen (`vg_cell_seen`).
 pub fn cell_cover(record: &[u8]) -> f32 {
     record.get(3).map_or(0.0, |&c| f32::from(c) / 255.0)
 }

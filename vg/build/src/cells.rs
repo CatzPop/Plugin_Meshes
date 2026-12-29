@@ -5,7 +5,9 @@
 //! for whatever leaves are inside a cube of space: a point of one of them, picked at random by
 //! area (its position's mean, its normal, its uv), and how much of the cube's face they cover.
 //! It is drawn as a square of the cube's size, each pixel of it or not by that cover, so that
-//! many cells behind each other are as dense as the leaves were.
+//! many cells behind each other are as dense as the leaves were. More of it are drawn the more
+//! the leaf is turned to the eye (`vg_cell_seen`), so that what is seen of a crown is lit as its
+//! leaves are.
 //!
 //! The error of a level is its cell size: measured against trees at 15 to 500 pixels, cells of
 //! a size look as far from the whole tree as triangles simplified to that error do. So the loose

@@ -19,9 +19,14 @@ fn vg_cell_reach(cl: VgCluster, m: mat4x4<f32>) -> vec2<f32> {
     return 0.5 * vg_cell_size(cl) * vg_cell_scale(m) * vec2<f32>(across, up);
 }
 
-// The share of its pixels the cell at vertex `v` keeps, as `vg_part_keep` gives a part's.
-fn vg_cell_keep(cs: u32, h: VgdPos, v: u32) -> u32 {
-    let level = u32(vg_cell_surface(cs, h, v).w * f32(VG_COMPOSED_KEEP_ONE) + 0.5);
+// The share of its pixels the cell at vertex `v` keeps in the view `vg_cell_reach` is for, as
+// `vg_part_keep` gives a part's.
+fn vg_cell_keep(cs: u32, h: VgdPos, m: mat4x4<f32>, v: u32) -> u32 {
+    let surface = vg_cell_surface(cs, h, v);
+    let camera = vg_cameras[vg_drawn_view];
+    let toward = vg_toward_eye(camera.view, camera.proj, camera.position_near.xyz, (m * vec4<f32>(vgd_pos(h, v), 1.0)).xyz);
+    let cover = vg_cell_seen(surface.w, vg_cell_turned(surface.xyz, m, toward));
+    let level = u32(cover * f32(VG_COMPOSED_KEEP_ONE) + 0.5);
     if level >= VG_COMPOSED_KEEP_ONE {
         return VG_COMPOSED_KEEP_ALL;
     }
