@@ -31,6 +31,8 @@ bevy_mikktspace = { workspace = true }
 glam.workspace = true
 log.workspace = true
 thiserror = { workspace = true }
+# The glTF document's own JSON, for what its loader leaves out
+serde_json = { workspace = true }
 
 # GPU
 wgpu = { workspace = true }
