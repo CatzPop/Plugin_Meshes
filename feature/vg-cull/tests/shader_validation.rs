@@ -21,13 +21,7 @@ fn cull_shader_validates() {
         .validate(&m)
         .unwrap_or_else(|e| panic!("{name}: {e:?}"));
         let entries: &[&str] = if name == "vg_cull.wgsl" {
-            &[
-                "cs_tiles",
-                "cs_seed",
-                "cs_phase_init",
-                "cs_traverse",
-                "cs_finalize",
-            ]
+            &["cs_seed", "cs_phase_init", "cs_traverse", "cs_finalize"]
         } else {
             &["cs_seed_live"]
         };
@@ -53,7 +47,7 @@ fn shader_struct_sizes_match_the_uploads() {
             .unwrap_or_else(|| panic!("missing {name}"));
         layouter[h].size
     };
-    assert_eq!(size("CullParams"), 112);
+    assert_eq!(size("CullParams"), 96);
     // The seed block: the live rows, the first of them, and padding.
     assert_eq!(size("VgSeed"), 16);
     assert_eq!(
@@ -344,8 +338,8 @@ fn find_fxc() -> Option<std::path::PathBuf> {
     None
 }
 
-/// The traversal's workgroup memory (its job deque, emission staging with the fade words, and
-/// tile table) fits the smallest limit a device may have (wgpu's default, 16384 bytes).
+/// The traversal's workgroup memory (its job deque and emission staging with the fade
+/// words) fits the smallest limit a device may have (wgpu's default, 16384 bytes).
 #[test]
 fn workgroup_memory_fits_the_default_limit() {
     let m = module();

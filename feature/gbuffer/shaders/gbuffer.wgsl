@@ -227,8 +227,8 @@ fn mesh_switch_ratio_of(inst: GpuInstanceData) -> f32 {
     if (inst.flags & INSTANCE_FLAG_IMPOSTOR_READY) == 0u {
         return -1.0;
     }
-    let center = (coordinate_spaces[instance_coordinate_space(inst.flags)] * vec4<f32>(inst.bounds.xyz, 1.0)).xyz;
-    return mesh_impostor_switch_ratio(cameras[0], inst.bounds.w, distance(center, cameras[0].position_near.xyz),
+    let sphere = placed_sphere(coordinate_spaces[instance_coordinate_space(inst.flags)], inst.bounds);
+    return mesh_impostor_switch_ratio(cameras[0], sphere.w, distance(sphere.xyz, cameras[0].position_near.xyz),
         globals.screen_height, MESH_SWITCH_SIZE * globals.render_scale);
 }
 

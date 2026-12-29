@@ -1,4 +1,5 @@
 //!use helio_prelude
+//!use mesh_draw_rows
 //!use mesh_representation
 // Group 0 of every virtual-geometry raster kernel: the scene-side inputs.
 // Prepended after `helio_vg_format::WGSL`; `vg_page_pool` / `vg_asset_quant`
@@ -24,7 +25,7 @@
 
 
 // Row of the scene join's `static_objects` buffer (`StaticObjectComponent`,
-// 60 words = 240 bytes). Only the transform (words 4..20) is read here.
+// 60 words = 240 bytes).
 struct VgObject {
     head:      array<u32, 4>,
     transform: array<array<f32, 4>, 4>,
@@ -72,10 +73,25 @@ const VG_SW_ROW: u32 = 32768u;
 // builds the same row from the object row when the cull wrote none.
 @group(0) @binding(9) var<storage, read> vg_contexts: array<VgInstanceContext>;
 // binding 10: vg_poses (`helio_vg_format::skin::poses_binding_wgsl`)
+// binding 11: the tiles of a depth-only draw (vg_depth_tiles.wgsl)
+// The frame's coordinate spaces: a row in a rigid frame is relative to it. The cull's
+// contexts are placed already.
+@group(0) @binding(12) var<storage, read> coordinate_spaces: array<mat4x4<f32>>;
+
+// Takes what `row` holds to the frame (`flags` is word 58 of the row).
+fn vg_object_space(row: VgObject) -> mat4x4<f32> {
+    return coordinate_spaces[instance_coordinate_space(row.rest[38])];
+}
+
+// The row's own bounding sphere (`bounds`, words 48..51 of the row), relative to its
+// space: what the dissolve is keyed by in every representation of an instance.
+fn vg_object_bounds(row: VgObject) -> vec4<f32> {
+    return bitcast<vec4<f32>>(vec4<u32>(row.rest[28], row.rest[29], row.rest[30], row.rest[31]));
+}
 
 fn vg_object_matrix(row: VgObject) -> mat4x4<f32> {
     let t = row.transform;
-    return mat4x4<f32>(
+    return vg_object_space(row) * mat4x4<f32>(
         vec4<f32>(t[0][0], t[0][1], t[0][2], t[0][3]),
         vec4<f32>(t[1][0], t[1][1], t[1][2], t[1][3]),
         vec4<f32>(t[2][0], t[2][1], t[2][2], t[2][3]),
@@ -192,9 +208,7 @@ fn vg_level_faded_out(fade: u32, instance: u32, pixel: vec2<i32>) -> bool {
     if fade == VG_LEVEL_FADE_ALL {
         return false;
     }
-    // The object row's `bounds` centre (words 48..51 of the row).
-    let rest = vg_object(vg_instances[instance], 0u).rest;
-    let center = vec3<f32>(bitcast<f32>(rest[28]), bitcast<f32>(rest[29]), bitcast<f32>(rest[30]));
+    let center = vg_object_bounds(vg_object(vg_instances[instance], 0u)).xyz;
     let camera = vg_cameras[vg_params.view_index];
     let value = mesh_dissolve_mask(vec2<u32>(pixel), mesh_dissolve_key(center), mesh_dissolve_frame(camera, vg_params.frame));
     return value < (fade & 0xffffu) || value >= (fade >> 16u);
@@ -263,11 +277,11 @@ override VG_ROW_DISSOLVE: bool = false;
 // `mesh_dissolve_keeps_impostor` of the same instance key).
 fn vg_dissolved(instance: u32, pixel: vec2<i32>) -> bool {
     if VG_ROW_DISSOLVE {
-        // `bounds` and `first_index` (words 48..51 and 53 of the row).
-        let rest = vg_object(vg_instances[instance], 0u).rest;
-        let center = vec3<f32>(bitcast<f32>(rest[28]), bitcast<f32>(rest[29]), bitcast<f32>(rest[30]));
+        let row = vg_object(vg_instances[instance], 0u);
+        let center = vg_object_bounds(row).xyz;
+        // `first_index` (word 53 of the row).
         return !mesh_dissolve_keeps_geometry(vec2<u32>(pixel), mesh_dissolve_key(center),
-            vg_cameras[vg_params.view_index], vg_params.frame, rest[33]);
+            vg_cameras[vg_params.view_index], vg_params.frame, row.rest[33]);
     }
     if !VG_DISSOLVE {
         return false;
@@ -276,12 +290,12 @@ fn vg_dissolved(instance: u32, pixel: vec2<i32>) -> bool {
     if (inst.flags & VG_INST_IMPOSTOR) == 0u {
         return false;
     }
-    // The object row's `bounds` (words 48..52 of the row).
-    let rest = vg_object(inst, 0u).rest;
-    let center = vec3<f32>(bitcast<f32>(rest[28]), bitcast<f32>(rest[29]), bitcast<f32>(rest[30]));
+    let row = vg_object(inst, 0u);
+    let bounds = vg_object_bounds(row);
+    let sphere = placed_sphere(vg_object_space(row), bounds);
     let camera = vg_cameras[vg_params.view_index];
-    let ratio = mesh_impostor_switch_ratio(camera, bitcast<f32>(rest[31]),
-        distance(center, camera.position_near.xyz), f32(vg_params.height), vg_params.switch_pixels);
+    let ratio = mesh_impostor_switch_ratio(camera, sphere.w,
+        distance(sphere.xyz, camera.position_near.xyz), f32(vg_params.height), vg_params.switch_pixels);
     let level = mesh_dissolve_level(ratio, vg_params.dissolve_band);
-    return !mesh_dissolve_keeps_geometry(vec2<u32>(pixel), mesh_dissolve_key(center), camera, vg_params.frame, level);
+    return !mesh_dissolve_keeps_geometry(vec2<u32>(pixel), mesh_dissolve_key(bounds.xyz), camera, vg_params.frame, level);
 }

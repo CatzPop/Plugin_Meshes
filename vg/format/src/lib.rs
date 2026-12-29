@@ -13,13 +13,6 @@ pub const WGSL: &str = include_str!("../shaders/vg_format.wgsl");
 pub const CLUSTER_MAX_TRIS: u32 = 128;
 pub const CLUSTER_MAX_VERTS: u32 = 128;
 pub const CLUSTER_MIN_TRIS: u32 = 32;
-/// Default of the overdraw valve's limit: triangles per covered pixel one
-/// 16x16 screen tile may hold before the clusters over it are coarsened.
-/// Measured on the museum and forest (RTX 4090, 1280x720, revision-13 caches):
-/// off, the overview selects 203M triangles in 29 ms of GPU; at 16 it selects
-/// 26M in 9.6 ms, and 32 measures the same within 3%, so the valve only acts
-/// on the pathological tiles (sub-pixel foliage) it exists for.
-pub const DEFAULT_TILE_DENSITY_LIMIT: f32 = 16.0;
 
 /// The least the stored errors of a crowded mesh ([`crowding`]) count unless a project says otherwise:
 /// a plant drawn at about three pixels of its worst leaf's error, which nearly all of it is within a
@@ -914,6 +907,14 @@ pub fn instance_context_wgsl(
     )
 }
 
+/// The matrices of a frame without coordinate spaces: its own (slot 0, identity) alone.
+pub const COORDINATE_SPACES_STAND_IN: [[f32; 4]; 4] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
 /// One [`GpuVgInstanceContext`], all zero (not written): what a pass binds as its contexts while
 /// the run's cull publishes none.
 pub fn instance_context_stand_in() -> [u8; std::mem::size_of::<GpuVgInstanceContext>()] {
@@ -992,7 +993,8 @@ impl GpuVgInstance {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct GpuVgInstanceContext {
-    /// Rows of the instance's 3x4 affine model matrix.
+    /// Rows of the instance's 3x4 affine model matrix, in the frame (a rigid frame's member is
+    /// placed by its frame).
     pub model: [[f32; 4]; 3],
     /// The largest scale of the model's axes.
     pub scale: f32,
@@ -1032,7 +1034,7 @@ pub enum VgMode {
 /// Which visibility tests a run's cull makes of its composed (Clade) instances and their pieces (the
 /// project's `clade.cull` setting); every other instance of the run is always tested in full. Every
 /// scope draws the same picture: a narrower one rejects less and so draws what is hidden or off
-/// screen, which changes no pixel. Where the buffers or the overdraw valve would change the picture
+/// screen, which changes no pixel. Where the buffers would change the picture
 /// under a narrower scope the cull uses [`Self::Full`] and says so
 /// (`helio_pass_vg_cull::VgCullCore::fell_back`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -411,6 +411,7 @@ fn run(g: &Gpu, s: &Scene, alpha: &Alpha, software: bool) -> Run {
         published: None,
         contexts: None,
         poses: None,
+        spaces: None,
         hw_indirect: &hw_indirect,
         hw_indirect_offset: 0,
         hw_ranges: &hw_ranges,
@@ -635,6 +636,12 @@ fn depth_map(
         wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::VERTEX,
     );
     let tiles = buffer_init(g, "tiles", &tiles, wgpu::BufferUsages::UNIFORM);
+    let spaces = buffer_init(
+        g,
+        "spaces",
+        &helio_vg_format::COORDINATE_SPACES_STAND_IN,
+        st,
+    );
     let view_refs: Vec<&wgpu::TextureView> = alpha.views.iter().collect();
     let groups = raster.groups(
         &g.device,
@@ -648,6 +655,7 @@ fn depth_map(
             objects: &objects,
             contexts: &contexts,
             poses: None,
+            spaces: &spaces,
             materials: &alpha.materials,
             textures: MaterialTextureBindings {
                 material_textures: &alpha.material_textures,

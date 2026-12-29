@@ -179,6 +179,8 @@ struct Scene {
     hw_tris: u32,
     /// The surface family (0 one-sided, 1 two-sided) cluster A is drawn in.
     hw_family: usize,
+    /// The rigid frame the instance is in, its row relative to it.
+    frame: Option<Mat4>,
 }
 
 fn scene() -> Scene {
@@ -223,6 +225,7 @@ fn scene_of(hw_family: usize, behind: bool) -> Scene {
         sw_count: 2,
         hw_tris: 32,
         hw_family,
+        frame: None,
     }
 }
 
@@ -233,6 +236,7 @@ struct Resources {
     visible: wgpu::Buffer,
     instances: wgpu::Buffer,
     objects: wgpu::Buffer,
+    spaces: wgpu::Buffer,
     hw_indirect: wgpu::Buffer,
     hw_ranges: wgpu::Buffer,
     sw_meta: wgpu::Buffer,
@@ -253,7 +257,11 @@ fn resources(g: &Gpu, s: &Scene) -> Resources {
         object_row: 0,
     };
     let mut object = [0f32; 60];
-    object[4..20].copy_from_slice(&Mat4::IDENTITY.to_cols_array());
+    let frame = s.frame.unwrap_or(Mat4::IDENTITY);
+    object[4..20].copy_from_slice(&frame.inverse().to_cols_array());
+    if s.frame.is_some() {
+        object[58] = f32::from_bits(helio_mesh_api::set_coordinate_space(0, 1));
+    }
     let mut hw = [DrawIndirectArgs::default(); HW_DRAWS];
     let draw = s.hw_family * HW_BIN_CAPS.len() + hw_bin_for_tris(s.hw_tris);
     hw[draw] = DrawIndirectArgs {
@@ -275,6 +283,12 @@ fn resources(g: &Gpu, s: &Scene) -> Resources {
         visible: buffer_init(g, "visible", &visible, st),
         instances: buffer_init(g, "instances", &[inst], st),
         objects: buffer_init(g, "objects", &object, st),
+        spaces: buffer_init(
+            g,
+            "spaces",
+            &[Mat4::IDENTITY, frame].map(|m| m.to_cols_array()),
+            st,
+        ),
         hw_indirect: buffer_init(g, "hw indirect", &hw, wgpu::BufferUsages::INDIRECT),
         hw_ranges: buffer_init(g, "hw ranges", &ranges, wgpu::BufferUsages::VERTEX),
         sw_meta: buffer_init(
@@ -370,6 +384,7 @@ fn run_counting(g: &Gpu, s: &Scene, force_fallback: bool, count_tiles: bool) -> 
         published: None,
         contexts: None,
         poses: None,
+        spaces: Some(&r.spaces),
         hw_indirect: &r.hw_indirect,
         hw_indirect_offset: 0,
         hw_ranges: &r.hw_ranges,
@@ -654,6 +669,28 @@ fn raster_matches_reference() {
 
 /// Triangles of every shape up to the box the integer walk takes, slivers and level edges among
 /// them: the kernel that walks each row's span draws the pixels of the one that tests each pixel.
+/// An instance of a rigid frame lands where the frame places it, in both rasters.
+#[test]
+fn a_rigid_frame_places_what_it_holds() {
+    let Some(g) = gpu() else {
+        return;
+    };
+    let mut s = scene();
+    let world = run(&g, &s, false);
+    // A quarter turn and whole numbers: placing a vertex is exact.
+    s.frame = Some(Mat4::from_cols(
+        glam::vec4(0.0, 0.0, -1.0, 0.0),
+        glam::Vec4::Y,
+        glam::vec4(1.0, 0.0, 0.0, 0.0),
+        glam::vec4(600.0, 20.0, -90.0, 1.0),
+    ));
+    let framed = run(&g, &s, false);
+    assert!(world.vis.iter().any(|&v| v != VIS_EMPTY));
+    assert_eq!(framed.vis, world.vis);
+    assert_eq!(framed.depth, world.depth);
+    assert_eq!(framed.keys, world.keys);
+}
+
 #[test]
 fn walking_spans_draws_what_testing_every_pixel_draws() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

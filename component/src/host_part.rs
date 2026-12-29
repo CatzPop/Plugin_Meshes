@@ -267,7 +267,6 @@ pub fn virtual_geometry_runtime_settings(
         prefetch_factor: settings.prefetch_factor,
         level_hysteresis: settings.level_hysteresis,
         level_fade_band: settings.level_fade_band,
-        tile_density_limit: settings.tile_density_limit,
         ..helio_vg_stream::VgRuntimeSettings::default()
     }
 }
@@ -658,8 +657,7 @@ mod tests {
     use super::*;
 
     /// Every project setting reaches the runtime settings the cull and raster
-    /// passes read (`feature/vg`'s `cull_settings` copies `tau_px`,
-    /// `prefetch_factor` and `tile_density_limit` into `VgCullDynamic`).
+    /// passes read (`feature/vg`'s `cull_settings` copies them into `VgCullDynamic`).
     /// Distinct non-default values, so a field mapped from the wrong source or left at its default
     /// fails here.
     #[test]
@@ -670,7 +668,6 @@ mod tests {
             prefetch_factor: 4.5,
             level_hysteresis: 0.75,
             level_fade_band: 0.3,
-            tile_density_limit: 0.0,
             page_budget_mb: 777,
             page_uploads: 33,
             coarser_when_full: true,
@@ -691,10 +688,6 @@ mod tests {
         assert_eq!(runtime.prefetch_factor, 4.5);
         assert_eq!(runtime.level_hysteresis, 0.75);
         assert_eq!(runtime.level_fade_band, 0.3);
-        assert_eq!(
-            runtime.tile_density_limit, 0.0,
-            "0 (valve off) is forwarded"
-        );
         assert_eq!((runtime.page_budget_mb, runtime.page_uploads), (777, 33));
         assert_eq!(runtime.coarsest_tau_px, Some(9.0));
         let off = VirtualGeometrySettings {
@@ -762,12 +755,10 @@ mod tests {
         let runtime = virtual_geometry_runtime_settings(
             VirtualGeometrySettings {
                 prefetch_factor: 1000.0,
-                tile_density_limit: -4.0,
                 ..VirtualGeometrySettings::default()
             },
             false,
         );
         assert_eq!(runtime.prefetch_factor, 8.0);
-        assert_eq!(runtime.tile_density_limit, 0.0);
     }
 }

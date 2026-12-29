@@ -167,6 +167,8 @@ pub struct ClusterCasterFrame<'a> {
     pub objects: &'a wgpu::Buffer,
     /// [`crate::SKIN_POSES`]; `None`: nothing is skinned.
     pub poses: Option<&'a wgpu::Buffer>,
+    /// The frame's coordinate spaces (`helio_core::frame_values::COORDINATE_SPACES`).
+    pub spaces: &'a wgpu::Buffer,
     /// The `materials` rows and the texture table the cut-outs are tested with.
     pub materials: &'a wgpu::Buffer,
     pub textures: helio_mats::MaterialTextureBindings<'a>,

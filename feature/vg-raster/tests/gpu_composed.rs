@@ -386,6 +386,7 @@ fn draw(g: &Gpu, setup: Setup) -> Drawn {
         published: Some((&buffers.6, &buffers.7)),
         contexts: contexts.as_ref(),
         poses: None,
+        spaces: None,
         hw_indirect: &buffers.8,
         hw_indirect_offset: 0,
         // Every bin's base row 0.

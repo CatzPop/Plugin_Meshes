@@ -42,9 +42,8 @@ const RUN_SEEDS: u32 = 1 << 18;
 const JOB_STRIDE: u64 = 512;
 const JOB_TILES: u64 = 256;
 /// Pixels across the view the cull is told of. A face's texels are in its camera instead
-/// (`FaceJob::texels`), so one set of cull parameters serves faces of every size; what the cull
-/// keeps per tile of the screen, which no face uses, stays one tile.
-const VIEW_PX: u32 = helio_pass_vg_cull::TILE_SIZE;
+/// (`FaceJob::texels`, relative to this), so one set of cull parameters serves faces of every size.
+const VIEW_PX: u32 = 16;
 /// Clusters one bin of a run holds. (16 MB of bins at the most.)
 const MAX_BIN_CLUSTERS: u32 = 1 << 17;
 /// Frames until a face that lacked detail is drawn again, and the most that grows to: it doubles
@@ -292,7 +291,6 @@ impl VgShadowCasters {
             history: false,
             views: true,
             history_bits: 1024,
-            tile_density_limit: 0.0,
             min_instance_px: 0.0,
             prefetch_factor: 1.0,
             // The seeds of a run are few, and its traversal waits for nothing.
@@ -493,6 +491,7 @@ impl ClusterCasterDrawer for VgShadowCasters {
             published_objects: None,
             composed_parts: None,
             poses: frame.poses,
+            spaces: Some(frame.spaces),
             classic_while_compiling: false,
             instance_count_words: Some(&self.counts),
         };
@@ -521,6 +520,7 @@ impl ClusterCasterDrawer for VgShadowCasters {
                 objects: frame.objects,
                 contexts: &bins.contexts,
                 poses: frame.poses,
+                spaces: frame.spaces,
                 materials: frame.materials,
                 textures: frame.textures,
             },

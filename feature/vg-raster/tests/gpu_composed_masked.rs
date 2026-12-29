@@ -423,6 +423,7 @@ fn covered_by(
         published: composed.then_some((&published_objects, &composed_parts)),
         contexts: None,
         poses: None,
+        spaces: None,
         hw_indirect: &hw_indirect,
         hw_indirect_offset: 0,
         hw_ranges: &hw_ranges,

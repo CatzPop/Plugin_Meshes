@@ -11,6 +11,7 @@ fn validate(label: &str, src: &str, caps: Capabilities) -> Result<naga::Module, 
         src,
         &[
             helio_portal_api::PORTAL_CHAIN_SNIPPET,
+            helio_mesh_api::DRAW_ROWS_SNIPPET,
             helio_mesh_api::REPRESENTATION_SNIPPET,
         ],
     );

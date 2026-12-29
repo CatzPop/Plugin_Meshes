@@ -302,10 +302,10 @@ fn ready_placed_enabled_instances_become_active_with_derived_flags() {
     }
 }
 
-/// The clusters are placed by the row's transform alone, which in a rigid frame is relative to
-/// the frame: such an instance stays with the triangles, as does one named as a composed plant.
+/// What a rigid frame holds is virtual geometry like anything else: the culls and the drawers place
+/// its row by the frame. Only a composed plant is not composed there: it is drawn as any other mesh.
 #[test]
-fn an_instance_in_a_rigid_frame_keeps_its_triangles() {
+fn an_instance_in_a_rigid_frame_is_virtual_geometry() {
     let (device, queue) = gpu();
     // Instance 0 is a plant and instance 1 virtual geometry, both in `space`.
     let drawn = |space: u32| {
@@ -329,7 +329,7 @@ fn an_instance_in_a_rigid_frame_keeps_its_triangles() {
     };
     // 2: asset not ready, 5: asset unknown.
     assert_eq!(drawn(0), (vec![1, 3, 4, 6, 7], [true, true]));
-    assert_eq!(drawn(3), (vec![3, 4, 6, 7], [false, false]));
+    assert_eq!(drawn(3), (vec![0, 1, 3, 4, 6, 7], [true, true]));
 }
 
 #[test]
