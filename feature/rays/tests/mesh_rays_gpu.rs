@@ -1904,6 +1904,65 @@ fn a_ray_does_not_meet_the_copy_of_the_surface_it_leaves() {
     }
 }
 
+/// A ray that leaves its surface through the surface's own copy still meets what stands past it,
+/// whichever of the two a traversal comes to first: a shadow ray ends at the first it meets.
+#[test]
+fn a_ray_past_its_own_copy_meets_what_stands_behind_it() {
+    let Some(gpu) = gpu() else { return };
+    let up = Vec3::new(0.7, 0.1, 0.5).normalize();
+    let mut quads = Vec::new();
+    let mut cases = Vec::new();
+    for k in 0..64u32 {
+        let x = 100.0 * k as f32;
+        let height = 0.1 + 0.15 * (k % 16) as f32;
+        let at = |z: f32, copy_error: f32| Quad {
+            copy_error,
+            transform: Mat4::from_scale_rotation_translation(
+                Vec3::splat(20.0),
+                Quat::IDENTITY,
+                Vec3::new(x, 0.0, z),
+            ),
+            ..Default::default()
+        };
+        let mut pair = [at(0.0, 0.001), at(height, 0.0)];
+        // The rows' order and a third of them alone, so that no one order of the tree does.
+        if k % 2 == 1 {
+            pair.reverse();
+        }
+        quads.extend(pair);
+        if k % 3 == 0 {
+            quads.push(at(-3.0, 0.0));
+        }
+        cases.push((
+            ray(Vec3::new(x, 0.1, -0.01), up, 50.0, 0.0, MASK_ALL),
+            (height + 0.01) / up.z,
+        ));
+    }
+    let scene = scene(gpu, &quads);
+    let table = materials(gpu, &quad_rows(&quads, &[material(0.4, 0.0)]));
+    let rays: Vec<SceneRay> = cases.iter().map(|(ray, _)| *ray).collect();
+    for class in [RayClass::Nearest, RayClass::Occlusion] {
+        let traced = trace(
+            gpu,
+            class,
+            &rays,
+            rays.len() as u32,
+            None,
+            None,
+            Some(&scene),
+            Some(&table),
+            1,
+        );
+        let wrong: Vec<_> = cases
+            .iter()
+            .enumerate()
+            .filter(|(k, (_, at))| (traced.hits[*k].t - at).abs() >= 1e-3)
+            .map(|(k, (_, at))| (k, traced.hits[k].t, *at))
+            .collect();
+        assert!(wrong.is_empty(), "{class:?}: ray, stopped, wall: {wrong:?}");
+    }
+}
+
 /// The drawn surface of a virtual-geometry mesh is a cut of its own, off the mesh by up to
 /// `RAY_DRAWN_ERROR` pixels, so an exact copy too stands over the pixels it is drawn under: a pixel's
 /// ray passes it there within that many of its footprints, whatever the scale. A ray from a hit
