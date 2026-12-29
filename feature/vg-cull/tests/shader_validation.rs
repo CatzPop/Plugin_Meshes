@@ -393,7 +393,11 @@ fn the_traversal_writes_its_large_steps_once() {
         .iter()
         .find(|e| e.name == "cs_traverse")
         .unwrap();
-    for (step, times) in [("try_cluster", 1), ("open_group", 1), ("occlusion_policy", 2)] {
+    for (step, times) in [
+        ("try_cluster", 1),
+        ("open_group", 1),
+        ("occlusion_policy", 2),
+    ] {
         assert_eq!(
             copies(&m, &traverse.function.body, step),
             times,
