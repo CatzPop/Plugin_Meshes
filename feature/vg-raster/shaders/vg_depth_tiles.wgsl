@@ -16,15 +16,16 @@ struct TileVsOut {
     // Of a cut-out surface (`DepthMaskedIn`).
     @location(1) uv: vec2<f32>,
     @location(2) @interpolate(flat) material: u32,
+    @location(5) @interpolate(flat) keep: u32,
+    @location(6) square: vec2<f32>,
 }
 
 // The vertex at `pos`, in the clip space of the view `vg_drawn_view`.
-fn vg_in_tile(pos: vec4<f32>, uv: vec2<f32>, material: u32) -> TileVsOut {
+fn vg_in_tile(pos: vec4<f32>) -> TileVsOut {
     let tile = vg_tiles[vg_drawn_view];
     var out: TileVsOut;
     out.pos = vec4<f32>(pos.xy * tile.xy + tile.zw * pos.w, pos.zw);
     out.inside = array<f32, 4>(pos.w + pos.x, pos.w - pos.x, pos.w + pos.y, pos.w - pos.y);
-    out.uv = uv;
-    out.material = material;
+    out.keep = VG_COMPOSED_KEEP_ALL;
     return out;
 }

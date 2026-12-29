@@ -8,6 +8,10 @@ pub const BINDINGS: &str = include_str!("../shaders/vg_bindings.wgsl");
 pub const DECODE: &str = helio_vg_format::DECODE_WGSL;
 /// A skinned instance's vertices ([`helio_vg_format::skin`]), after [`DECODE`].
 pub const SKIN: &str = helio_vg_format::skin::WGSL;
+/// Volume cells ([`helio_vg_format::GpuCluster::FLAG_CELLS`]), and how the cut-out rasters draw
+/// one: every cluster of them is in their bins (`vg_cull.wgsl`).
+pub const CELLS: &str = helio_vg_format::CELLS_WGSL;
+pub const CELL_PLACE: &str = include_str!("../shaders/vg_cell_place.wgsl");
 pub const RASTER_COMMON: &str = include_str!("../shaders/vg_raster_common.wgsl");
 pub const HW_RASTER: &str = include_str!("../shaders/vg_hw_raster.wgsl");
 pub const SW_RASTER: &str = include_str!("../shaders/vg_sw_raster.wgsl");
@@ -136,6 +140,8 @@ pub fn hw_masked_source(binding: helio_mats::MaterialBindingConfig, clip: bool) 
             &db,
             DECODE,
             SKIN,
+            CELLS,
+            CELL_PLACE,
             chain_clip(clip),
             &alpha,
             helio_mats::vg_alpha::WGSL,
@@ -155,7 +161,12 @@ pub fn depth_masked_source(binding: helio_mats::MaterialBindingConfig, tiles: bo
     depth_tiles_source(
         source,
         "let v = hw_masked_vertex(vi, draw_instance + bin_first);
-    return vg_in_tile(v.pos, v.uv, v.material);",
+    var out = vg_in_tile(v.pos);
+    out.uv = v.uv;
+    out.material = v.material;
+    out.keep = v.keep;
+    out.square = v.square;
+    return out;",
     )
 }
 /// The solid surfaces of a depth map: Tier 1's vertex stage, or with `tiles` the one that draws
@@ -167,7 +178,7 @@ pub fn depth_solid_source(tiles: bool) -> String {
     }
     depth_tiles_source(
         source,
-        "return vg_in_tile(hw_vertex(vi, draw_instance + bin_first).pos, vec2<f32>(0.0), 0u);",
+        "return vg_in_tile(hw_vertex(vi, draw_instance + bin_first).pos);",
     )
 }
 /// `source` with [`DEPTH_TILES`] and its entry point, whose text is `body`.
@@ -202,6 +213,8 @@ pub fn sw_masked_source(binding: helio_mats::MaterialBindingConfig, clip: bool) 
             &db,
             DECODE,
             SKIN,
+            CELLS,
+            CELL_PLACE,
             chain_clip(clip),
             RASTER_COMMON,
             CLUSTER_PLACE,
