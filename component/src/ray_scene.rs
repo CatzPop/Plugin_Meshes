@@ -244,6 +244,10 @@ const PLACED_TOGETHER: usize = 128;
 /// Frames between two looks for BLASes of shared poses nobody shows.
 const POSED_SWEEP: u32 = 64;
 
+/// The segments of a BLAS: first index (mesh-relative), index count and opacity
+/// each. Shared, since a crowd's keys are copied by the thousand.
+type Segments = Arc<[(u32, u32, bool)]>;
+
 /// A BLAS: what geometry, and each segment's opacity.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum BlasKey {
@@ -251,7 +255,7 @@ enum BlasKey {
     /// count and opacity each.
     Mesh {
         geometry: u128,
-        sections: Vec<(u32, u32, bool)>,
+        sections: Segments,
         /// What decides the parts of each section that is a cut-out, where
         /// micromaps are used; empty for a mesh of none.
         cut_outs: Vec<Option<CutOut>>,
@@ -261,25 +265,31 @@ enum BlasKey {
     Skinned {
         entity: u64,
         geometry: u128,
-        sections: Vec<(u32, u32, bool)>,
+        sections: Segments,
     },
     /// A shared pose on a mesh (its number in the skin cache), traced by
     /// every instance that shows it; its mesh and sections as a skinned one's.
     Posed {
         pose: u64,
         geometry: u128,
-        sections: Vec<(u32, u32, bool)>,
+        sections: Segments,
     },
     /// A deforming static mesh's own BLAS (its entity's bits; `Dynamic`
     /// movability): its vertices may change in place, so it is shared with
     /// no other instance, and its traced sections as a mesh's.
-    Deforming {
-        entity: u64,
-        sections: Vec<(u32, u32, bool)>,
-    },
+    Deforming { entity: u64, sections: Segments },
 }
 
 impl BlasKey {
+    /// A shared pose's, for `pose` in its place.
+    fn in_pose(&self, pose: u64) -> Self {
+        let mut key = self.clone();
+        if let Self::Posed { pose: before, .. } = &mut key {
+            *before = pose;
+        }
+        key
+    }
+
     /// What this BLAS is to every scene of the device, when it depends on its geometry alone
     /// (`crate::shared_blas`). A deforming, skinned or posed one is its scene's own.
     fn shared(&self) -> Option<SharedKey> {
@@ -491,6 +501,28 @@ struct Entry {
     /// Its place is held ([`MeshPlaces`]).
     placed: bool,
     state: Result<Traced, Skip>,
+}
+
+/// What it takes everyone traced in one shared pose, on one mesh with the same
+/// traced sections, to be traced in the next.
+struct PoseStep {
+    before: BlasKey,
+    /// The next one's BLAS, its number and its state.
+    key: BlasKey,
+    id: u64,
+    state: BlasState,
+    /// Who took it, and those of them that are near.
+    users: u32,
+    near: u32,
+}
+
+impl PoseStep {
+    fn sections(&self) -> Option<&Segments> {
+        match &self.key {
+            BlasKey::Posed { sections, .. } => Some(sections),
+            _ => None,
+        }
+    }
 }
 
 /// The shared pose a character shows and is not traced in yet.
@@ -865,11 +897,11 @@ impl WorldRayScene {
         // only went on to the next shared pose.
         {
             profiling::profile_scope!("ray_scene: follow poses");
-            for &entity in &skin_frame.moved {
-                if !dirty.contains(&entity) && !self.follow_pose(store, skins, entity) {
-                    dirty.insert(entity);
-                }
-            }
+            let moved = skin_frame.moved.iter().copied();
+            let followed: Vec<Entity> = moved.filter(|entity| !dirty.contains(entity)).collect();
+            self.follow_poses(store, skins, followed, |entity| {
+                dirty.insert(entity);
+            });
         }
         // A budget of meshes a frame; the rest wait for the next frames (a
         // level loading spreads over them).
@@ -1624,74 +1656,115 @@ impl WorldRayScene {
         BlasState::Queued
     }
 
-    /// `entity`, traced in a shared pose, is traced in the one it shows now, or
-    /// waits for that one's BLAS ([`Self::pose_waits`]). Nothing else of it
-    /// changes: its rows stay where they are, and so does it in the TLAS. A
-    /// crowd does this many times a second. False when it is more than that,
-    /// and it is to be evaluated.
-    fn follow_pose(&mut self, store: &SceneGpuStore, skins: &SkinCache, entity: Entity) -> bool {
-        if self.pose_waits.get(&entity).is_some_and(|wait| wait.whole) {
-            return false;
+    /// Each of `who`, traced in a shared pose, is traced in the one it shows now,
+    /// or waits for that one's BLAS ([`Self::pose_waits`]). Nothing else of it
+    /// changes: its rows stay where they are, and so does it in the TLAS. Those
+    /// of whom more changed go to `others`, to be evaluated.
+    ///
+    /// A crowd does this by the thousand in a frame, most of them together: what
+    /// a step from one pose to the next takes is looked up once for all who take
+    /// it ([`PoseStep`]).
+    fn follow_poses(
+        &mut self,
+        store: &SceneGpuStore,
+        skins: &SkinCache,
+        who: impl IntoIterator<Item = Entity>,
+        mut others: impl FnMut(Entity),
+    ) {
+        let mut steps: HashMap<(u64, u64), Vec<PoseStep>> = HashMap::default();
+        for entity in who {
+            let followed = self.follow_pose(store, skins, entity, &mut steps);
+            if followed.is_none() {
+                others(entity);
+            }
         }
-        let Some(Ok(traced)) = self.entries.get(&entity).map(|e| &e.state) else {
-            return false;
-        };
+        for step in steps.into_values().flatten() {
+            // The one before stays for whoever shows it next (`sweep_posed`).
+            if let Some(blas) = self.blases.get_mut(&step.before) {
+                blas.users -= step.users;
+                blas.near -= step.near;
+            }
+            if let Some(blas) = self.blases.get_mut(&step.key) {
+                blas.users += step.users;
+                blas.near += step.near;
+            }
+        }
+    }
+
+    /// One of [`Self::follow_poses`]; `None` when it is to be evaluated.
+    fn follow_pose(
+        &mut self,
+        store: &SceneGpuStore,
+        skins: &SkinCache,
+        entity: Entity,
+        steps: &mut HashMap<(u64, u64), Vec<PoseStep>>,
+    ) -> Option<()> {
+        if self.pose_waits.get(&entity).is_some_and(|wait| wait.whole) {
+            return None;
+        }
+        let traced = self.entries.get(&entity)?.state.as_ref().ok()?;
         let BlasKey::Posed {
             pose: before,
-            geometry,
             sections,
+            ..
         } = &traced.key
         else {
-            return false;
+            return None;
         };
-        let (Some(skin), Some(indices), Source::Skinned { first_index }) = (
-            skins.instance(entity),
-            SkeletalMeshComponent::indices_gpu_handle(store, entity.index()),
-            traced.source_hint.0,
-        ) else {
-            return false;
-        };
-        let Some(pose) = skin.shared else {
-            return false;
-        };
+        let skin = skins.instance(entity)?;
+        let pose = skin.shared?;
+        let indices = SkeletalMeshComponent::indices_gpu_handle(store, entity.index())?;
         if traced.rows.first().map(|row| row.base_vertex) != Some(skin.mesh_vertex)
-            || indices.offset != first_index
+            || !matches!(traced.source_hint.0, Source::Skinned { first_index } if first_index == indices.offset)
         {
-            return false;
+            return None;
         }
+        let mut next = None;
         if pose != *before {
-            let key = BlasKey::Posed {
-                pose,
-                geometry: *geometry,
-                sections: sections.clone(),
+            let steps = steps.entry((*before, pose)).or_default();
+            let at = steps
+                .iter()
+                .position(|step| step.sections() == Some(sections));
+            let at = match at {
+                Some(at) => at,
+                None => {
+                    let (before, hint) = (traced.key.clone(), traced.source_hint);
+                    let key = before.in_pose(pose);
+                    let state = self.want_posed(&key, hint);
+                    steps.push(PoseStep {
+                        id: self.blases[&key].id,
+                        before,
+                        key,
+                        state,
+                        users: 0,
+                        near: 0,
+                    });
+                    steps.len() - 1
+                }
             };
-            let (slot, near) = (traced.slot, traced.near);
-            match self.want_posed(&key, traced.source_hint) {
+            next = Some(&mut steps[at]);
+        }
+        let traced = self.entries.get_mut(&entity)?.state.as_mut().ok()?;
+        if let Some(step) = next {
+            match step.state {
                 BlasState::Built => {}
-                BlasState::Queued if slot.is_none() => {}
+                BlasState::Queued if traced.slot.is_none() => {}
                 BlasState::Queued => {
+                    let key = step.key.clone();
                     self.pose_waits
                         .insert(entity, PoseWait { key, whole: false });
-                    return true;
+                    return Some(());
                 }
-                BlasState::Dropped | BlasState::Failed => return false,
+                BlasState::Dropped | BlasState::Failed => return None,
             }
-            let blas = self.blases.get_mut(&key).expect("wanted");
-            blas.users += 1;
-            blas.near += u32::from(near);
-            if let Some(slot) = slot {
-                self.instances[slot].geometry_id = blas.id;
+            step.users += 1;
+            step.near += u32::from(traced.near);
+            if let Some(slot) = traced.slot {
+                self.instances[slot].geometry_id = step.id;
             }
-            let traced = self.traced_mut(entity).expect("held above");
-            let before = std::mem::replace(&mut traced.key, key);
-            // It stays for whoever shows it next (`sweep_posed`).
-            if let Some(blas) = self.blases.get_mut(&before) {
-                blas.users -= 1;
-                blas.near -= u32::from(near);
-            }
+            traced.key = step.key.clone();
         }
         self.pose_waits.remove(&entity);
-        let traced = self.traced_mut(entity).expect("held above");
         for row in &mut traced.rows {
             row.skinned_vertex = skin.cache_vertex;
         }
@@ -1700,7 +1773,7 @@ impl WorldRayScene {
             self.table.repose(first, count, skin.cache_vertex);
             self.table_dirty = true;
         }
-        true
+        Some(())
     }
 
     /// Characters traced in an earlier pose than they show, and how far the
@@ -1714,10 +1787,6 @@ impl WorldRayScene {
         let nearest = waits.fold(nearest, f64::min);
         let late = refits + self.pose_waits.len();
         (late, (late > 0).then_some(nearest))
-    }
-
-    fn traced_mut(&mut self, entity: Entity) -> Option<&mut Traced> {
-        self.entries.get_mut(&entity)?.state.as_mut().ok()
     }
 
     /// Who waited for a shared pose this frame built is traced in it in the
@@ -1736,14 +1805,18 @@ impl WorldRayScene {
             .filter(|(_, wait)| state(wait) != Some(BlasState::Queued))
             .map(|(entity, wait)| (*entity, wait.whole))
             .collect();
-        for (entity, whole) in ready {
-            if whole {
-                self.stats_stale = true;
-                self.evaluate(world, mirror, store, skins, entity);
-            } else if !self.follow_pose(store, skins, entity) {
-                self.pose_waits.remove(&entity);
-                self.pending.insert(entity, 0);
-            }
+        for (entity, _) in ready.iter().filter(|(_, whole)| *whole) {
+            self.stats_stale = true;
+            self.evaluate(world, mirror, store, skins, *entity);
+        }
+        let ready = ready.into_iter().filter(|(_, whole)| !whole);
+        let mut others = Vec::new();
+        self.follow_poses(store, skins, ready.map(|(entity, _)| entity), |entity| {
+            others.push(entity);
+        });
+        for entity in others {
+            self.pose_waits.remove(&entity);
+            self.pending.insert(entity, 0);
         }
     }
 
@@ -1836,7 +1909,8 @@ impl WorldRayScene {
         }
         let transform = tlas_transform(traced.world, self.origin);
         let mut emitting = Vec::new();
-        for (index, (row, (first, count, _))) in traced.rows.iter().zip(sections).enumerate() {
+        for (index, (row, (first, count, _))) in traced.rows.iter().zip(sections.iter()).enumerate()
+        {
             if row.flags & RAY_INSTANCE_EMITS == 0 || *count < 3 {
                 continue;
             }
@@ -3531,7 +3605,7 @@ impl WorldRayScene {
                 | BlasKey::Skinned { sections, .. }
                 | BlasKey::Posed { sections, .. } => sections,
             };
-            for (row, (_, index_count, _)) in traced.rows.iter().zip(sections) {
+            for (row, (_, index_count, _)) in traced.rows.iter().zip(sections.iter()) {
                 if row.flags & RAY_INSTANCE_EMITS != 0 {
                     emitting_sections += 1;
                     emitting_triangles += u64::from(index_count / 3);
@@ -3766,7 +3840,7 @@ fn is_cut(rows: &[RayInstance]) -> bool {
 
 /// The BLAS segments of traced `sections` ([`BlasKey`]): first index
 /// (mesh-relative), index count and opacity each.
-fn segments_of(sections: &[(MeshSectionDraw, Entity, Surface)]) -> Vec<(u32, u32, bool)> {
+fn segments_of(sections: &[(MeshSectionDraw, Entity, Surface)]) -> Segments {
     sections
         .iter()
         .map(|(s, _, surface)| {
@@ -3999,7 +4073,7 @@ mod culling_tests {
             let holder = world.spawn();
             let key = BlasKey::Mesh {
                 geometry: 1,
-                sections: vec![(0, 3, true)],
+                sections: [(0, 3, true)].into(),
                 cut_outs: Vec::new(),
             };
             rays.blases
@@ -4133,7 +4207,7 @@ mod culling_tests {
                         } else {
                             0
                         },
-                    sections: vec![(0, 3, true)],
+                    sections: [(0, 3, true)].into(),
                     cut_outs: Vec::new(),
                 };
                 let source = (Source::Skinned { first_index: 0 }, 1);
@@ -4268,7 +4342,7 @@ mod culling_tests {
         queue.submit([encoder.finish()]);
         let key = |id: u64| BlasKey::Mesh {
             geometry: u128::from(id),
-            sections: vec![(0, 3, true)],
+            sections: [(0, 3, true)].into(),
             cut_outs: Vec::new(),
         };
         for id in 0..48u64 {
