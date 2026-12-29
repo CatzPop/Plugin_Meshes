@@ -12,14 +12,15 @@
 //! Each frame, after the scene's GPU mirror is flushed, the skin cache's
 //! pass and the ray-traced scene's BLAS and TLAS builds are recorded into
 //! one encoder, in that order (the deforming BLASes refit from the vertices
-//! the pass wrote), and submitted with the frame's own work, ahead of it
-//! (`rendering.fold_host_submits`).
+//! the pass wrote), and submitted with the frame's own work, ahead of it.
+//! The TLAS, which costs a crowd a walk over everyone, is recorded on another
+//! thread while the frame records.
 //!
 //! Its derivations run after the object joins and before the row joins, in
 //! this order: which VG assets are ready, which instances are VG-active,
 //! then the authored LOD selection (VG-active instances suppress it).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use engine_backend::scene::SharedScene;
 use engine_backend::scene::lock::SceneLockExt as _;
@@ -32,6 +33,7 @@ use crate::impostor_host::ImpostorHost;
 use crate::instanced_mesh_host::InstancedMeshHost;
 use crate::owned_geometry_host::OwnedGeometryHost;
 use crate::plant_objects_host::PlantObjectsHost;
+use crate::ray_scene::WorldRayScene;
 use crate::vg_settings::{VirtualGeometryMode, VirtualGeometrySettings};
 use crate::virtual_geometry_host::VirtualGeometryHost;
 
@@ -120,7 +122,18 @@ enum RayScene {
     Pending,
     /// No hardware ray queries on the renderer's device.
     Unsupported,
-    Ready(Box<crate::ray_scene::WorldRayScene>),
+    /// Another thread has it from the end of publishing until the frame is
+    /// submitted ([`helio::Renderer::record_with_frame`]).
+    Ready(Arc<Mutex<WorldRayScene>>),
+}
+
+impl RayScene {
+    fn get(&self) -> Option<MutexGuard<'_, WorldRayScene>> {
+        match self {
+            Self::Ready(rays) => Some(rays.lock().expect("the ray-traced scene")),
+            _ => None,
+        }
+    }
 }
 
 impl MeshesHostPart {
@@ -154,20 +167,14 @@ impl MeshesHostPart {
 
     /// The ray-traced scene (after the first frame, with hardware ray
     /// queries).
-    pub fn ray_scene(&self) -> Option<&crate::ray_scene::WorldRayScene> {
-        match &self.ray_scene {
-            RayScene::Ready(rays) => Some(rays),
-            _ => None,
-        }
+    pub fn ray_scene(&self) -> Option<MutexGuard<'_, WorldRayScene>> {
+        self.ray_scene.get()
     }
 
     /// How many mesh sections the ray-traced scene holds (`None` before the
     /// first frame or without hardware ray queries).
     pub fn ray_traced_sections(&self) -> Option<usize> {
-        match &self.ray_scene {
-            RayScene::Ready(rays) => Some(rays.instance_count()),
-            _ => None,
-        }
+        self.ray_scene.get().map(|rays| rays.instance_count())
     }
 
     /// The virtual-geometry streaming runtime (readiness, settings).
@@ -427,7 +434,7 @@ impl RenderHostPart for MeshesHostPart {
             self.instanced
                 .sync(scene, &self.owned_geometry, self.virtual_geometry.runtime());
         }
-        if let RayScene::Ready(rays) = &mut self.ray_scene {
+        if let Some(mut rays) = self.ray_scene.get() {
             profiling::profile_scope!("ray_scene.stream");
             rays.stream(&mirror);
         }
@@ -464,12 +471,12 @@ impl RenderHostPart for MeshesHostPart {
             renderer.request_graph_rebuild();
         }
         if matches!(self.ray_scene, RayScene::Pending) {
-            self.ray_scene = match crate::ray_scene::WorldRayScene::new(
+            self.ray_scene = match WorldRayScene::new(
                 renderer.device().clone(),
                 renderer.queue().clone(),
                 self.impostors.plant_cards(),
             ) {
-                Some(rays) => RayScene::Ready(Box::new(rays)),
+                Some(rays) => RayScene::Ready(Arc::new(Mutex::new(rays))),
                 None => {
                     tracing::info!(
                         "Meshes: the renderer's device has no hardware ray queries; rays (GI) see no meshes"
@@ -508,7 +515,7 @@ impl RenderHostPart for MeshesHostPart {
             skins.update(&scene.world, view.as_ref(), &queue, &mut encoder)
         };
         let mut ray_time = std::time::Duration::ZERO;
-        if let RayScene::Ready(rays) = &mut self.ray_scene {
+        if let Some(mut rays) = self.ray_scene.get() {
             profiling::profile_scope!("ray_scene.prepare");
             let started = std::time::Instant::now();
             rays.set_instance_sets(self.instanced.ray_sets());
@@ -567,20 +574,22 @@ impl RenderHostPart for MeshesHostPart {
             helio_mesh_api::stats::CPU_VIRTUAL_GEOMETRY_SYNC_US,
             self.sync_micros[1],
         );
-        if let RayScene::Ready(rays) = &mut self.ray_scene {
+        let mut record = move |rays: &mut WorldRayScene, encoder: &mut wgpu::CommandEncoder| {
             profiling::profile_scope!("ray_scene.record");
             let started = std::time::Instant::now();
-            rays.record(&mut encoder, &stats);
+            rays.record(encoder, &stats);
             ray_time += started.elapsed();
             stats.add_named(
                 helio_mesh_api::stats::CPU_RAY_SCENE_PREPARE_US,
                 ray_time.as_micros() as u64,
             );
-        }
-        // Finished beside the frame's recording: the acceleration structures'
-        // builds are encoded there.
-        renderer.submit_with_frame(encoder);
-        if let RayScene::Ready(rays) = &self.ray_scene {
+        };
+        let mut recorded = true;
+        if let Some(mut rays) = self.ray_scene.get() {
+            recorded = !rays.upload();
+            if recorded {
+                record(&mut rays, &mut encoder);
+            }
             if let Some(scene_rays) = rays.scene_rays() {
                 renderer
                     .set_scene_payload(&helio_frame_api::rays::SCENE_RAYS, Arc::new(scene_rays));
@@ -602,6 +611,19 @@ impl RenderHostPart for MeshesHostPart {
                 None => renderer.clear_scene_payload(&helio_mesh_api::RAY_EMITTERS),
             }
         }
+        let rays = match &self.ray_scene {
+            RayScene::Ready(rays) if !recorded => Some(rays.clone()),
+            _ => None,
+        };
+        // Finished there too: the acceleration structures' builds are encoded
+        // then.
+        renderer.record_with_frame(move || {
+            if let Some(rays) = rays {
+                let mut rays = rays.lock().expect("the ray-traced scene");
+                record(&mut rays, &mut encoder);
+            }
+            encoder
+        });
     }
 
     /// Authored meshes: the ground's certified planes say nothing about

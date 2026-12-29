@@ -71,7 +71,6 @@
 use std::hash::Hasher;
 use std::sync::{Arc, Mutex};
 
-use helio_component::skinning::SharedPose;
 use helio_core::{BufferHandle, BufferKey};
 use helio_mesh_api::{SkinCacheRow, SkinReachEntry, SkinReachHeader, SkinnedVertex};
 use pulsar_scenedb::gpu::SceneGpuStore;
@@ -85,6 +84,7 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use crate::entity_map::EntityMap;
 
 use crate::components::{ShownShared, SkeletalMeshComponent, shared_palette};
+use crate::mesh_places::{MeshPlaces, world_sphere};
 use crate::pose_table::{PoseTable, Wanted};
 
 /// Lanes of a workgroup of the skin pass (`LANES` in `skin_cache.wgsl`).
@@ -169,6 +169,7 @@ struct Entry {
 
 /// The range of one shared pose on one mesh, written once.
 struct Shared {
+    key: SharedKey,
     /// Never another range's.
     serial: u64,
     cache: u32,
@@ -181,11 +182,90 @@ struct Shared {
 /// A mesh's geometry and a shared pose.
 type SharedKey = (u128, u64);
 
+/// Which range of [`SharedPoses`], while it is held.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SharedAt {
+    slot: u32,
+    serial: u64,
+}
+
 /// An instance that shows a shared pose.
+#[derive(Clone, Copy)]
 struct Follow {
     key: SharedKey,
-    /// The one rays see: it follows `key` a little later.
-    traced: SharedKey,
+    shown: SharedAt,
+    /// The one rays see: it follows `shown` a little later.
+    traced: SharedAt,
+}
+
+/// The ranges of the shared poses held. A crowd asks for the one each of it
+/// showed the frame before, which takes no search.
+#[derive(Default)]
+struct SharedPoses {
+    slots: Vec<Option<Shared>>,
+    free: Vec<u32>,
+    by_key: HashMap<SharedKey, SharedAt>,
+    by_serial: HashMap<u64, SharedAt>,
+    serial: u64,
+}
+
+impl SharedPoses {
+    fn len(&self) -> usize {
+        self.by_key.len()
+    }
+
+    fn get(&self, at: SharedAt) -> Option<&Shared> {
+        let held = self.slots.get(at.slot as usize)?.as_ref();
+        held.filter(|shared| shared.serial == at.serial)
+    }
+
+    fn get_mut(&mut self, at: SharedAt) -> Option<&mut Shared> {
+        let held = self.slots.get_mut(at.slot as usize)?.as_mut();
+        held.filter(|shared| shared.serial == at.serial)
+    }
+
+    fn insert(&mut self, key: SharedKey, cache: u32, count: u32, mesh_vertex: u32) -> SharedAt {
+        self.serial += 1;
+        let shared = Shared {
+            key,
+            serial: self.serial,
+            cache,
+            count,
+            mesh_vertex,
+            used: 0,
+        };
+        let slot = self.free.pop().unwrap_or(self.slots.len() as u32);
+        if slot as usize == self.slots.len() {
+            self.slots.push(None);
+        }
+        self.slots[slot as usize] = Some(shared);
+        let at = SharedAt {
+            slot,
+            serial: self.serial,
+        };
+        self.by_key.insert(key, at);
+        self.by_serial.insert(at.serial, at);
+        at
+    }
+
+    fn iter_mut(&mut self) -> impl Iterator<Item = &mut Shared> {
+        self.slots.iter_mut().flatten()
+    }
+
+    /// Lets go of those not `kept`, and gives each to `gone`; whether there
+    /// were any.
+    fn retain(&mut self, kept: impl Fn(&Shared) -> bool, mut gone: impl FnMut(Shared)) -> bool {
+        let before = self.len();
+        for (slot, held) in (0..).zip(&mut self.slots) {
+            if let Some(shared) = held.take_if(|shared| !kept(shared)) {
+                self.by_key.remove(&shared.key);
+                self.by_serial.remove(&shared.serial);
+                self.free.push(slot);
+                gone(shared);
+            }
+        }
+        self.len() != before
+    }
 }
 
 /// First-fit ranges of the cache's vertices.
@@ -236,41 +316,80 @@ pub struct SkinView {
     pub rays: helio_pass_mesh_rays::RayTracingSettings,
 }
 
-impl SkinView {
-    /// Whether the ray-tracing culling keeps the sphere.
-    fn traces(&self, center: glam::DVec3, radius: f64) -> bool {
-        self.rays.traces(center.distance(self.eye), radius, 1.0)
+/// A [`SkinView`], ready to be asked about thousands of spheres.
+struct Sight {
+    view: SkinView,
+    /// The frustum's four side planes, their normals of length 1.
+    sides: [glam::Vec4; 4],
+    /// How much of the view's height a sphere of radius 1 spans, a metre away
+    /// in a view with a perspective.
+    height: f32,
+    perspective: bool,
+}
+
+impl Sight {
+    fn of(view: &SkinView) -> Self {
+        let (m, length) = (view.view_proj, |row: glam::Vec4| row.truncate().length());
+        let (x, y, w) = (m.row(0), m.row(1), m.row(3));
+        Self {
+            view: *view,
+            sides: [w + x, w - x, w + y, w - y]
+                .map(|side| side / length(side).max(f32::MIN_POSITIVE)),
+            height: length(y),
+            perspective: length(w) > 0.0,
+        }
     }
 
-    /// Whether the sphere is inside the frustum's four side planes (one behind
-    /// the eye fails one).
+    /// Whether the ray-tracing culling keeps the sphere.
+    fn traces(&self, distance: f64, radius: f64) -> bool {
+        self.view.rays.traces(distance, radius, 1.0)
+    }
+
+    /// Whether the sphere is inside the frustum's side planes (one behind the
+    /// eye fails one).
     fn frames(&self, center: glam::DVec3, radius: f64) -> bool {
-        let c = (center - self.eye).as_vec3().extend(1.0);
-        let m = self.view_proj;
-        let row = |i: usize| glam::Vec4::new(m.x_axis[i], m.y_axis[i], m.z_axis[i], m.w_axis[i]);
-        let (x, y, w) = (row(0), row(1), row(3));
-        [w + x, w - x, w + y, w - y].iter().all(|plane| {
-            let n = plane.truncate().length();
-            plane.dot(c) >= -(radius as f32) * n
-        })
+        let c = (center - self.view.eye).as_vec3().extend(1.0);
+        let inside = |side: &glam::Vec4| side.dot(c) >= -(radius as f32);
+        self.sides.iter().all(inside)
     }
 
     /// How much of the view's height the sphere spans, wherever it is.
-    fn span(&self, center: glam::DVec3, radius: f64) -> f32 {
-        let row = |i: usize| {
-            let m = self.view_proj;
-            glam::Vec3::new(m.x_axis[i], m.y_axis[i], m.z_axis[i]).length()
-        };
-        let distance = center.distance(self.eye).max(radius).max(1e-6) as f32;
+    fn span(&self, distance: f64, radius: f64) -> f32 {
+        let distance = distance.max(radius).max(1e-6) as f32;
         // An orthographic view divides by nothing.
-        let depth = if row(3) > 0.0 { distance } else { 1.0 };
-        radius as f32 * row(1) / depth
+        let depth = if self.perspective { distance } else { 1.0 };
+        radius as f32 * self.height / depth
     }
 }
 
-/// A skinned instance the cache knows, resident or not.
+/// A skinned instance the cache knows, resident or not. What a frame asks of
+/// each is here, side by side for the whole crowd, and read from its component
+/// when that changes.
 #[derive(Default)]
 struct Known {
+    /// Its component changed and what is here is not from it yet.
+    changed: bool,
+    /// Its mesh's geometry, sphere and sections, and whether it asks to be
+    /// drawn as virtual geometry.
+    geometry: u128,
+    bounds_local: [f32; 4],
+    sections: u32,
+    clusters: bool,
+    /// It has a mesh component.
+    mesh: bool,
+    /// The world bounding sphere.
+    center: glam::DVec3,
+    radius: f64,
+    /// The camera frames it, or rays trace it. Its shadow is the shadow
+    /// cull's to say.
+    seen: bool,
+    /// The span and the time its mesh was last told of ([`Known::tell`]).
+    told: (f32, u32),
+    /// Its mesh is due another level of detail.
+    level_due: bool,
+    /// The shared pose it showed in frame `shown_in`.
+    shown: u64,
+    shown_in: u64,
     /// Its component changed and it is not posed from it yet (it was not
     /// wanted, or its mesh was not mirrored).
     pending: bool,
@@ -342,10 +461,10 @@ pub struct SkinCache {
     /// Every skinned instance the journal has shown, resident or not.
     known: EntityMap<Known>,
     /// The shared poses it holds, and who shows them.
-    shared: HashMap<SharedKey, Shared>,
-    serials: HashMap<u64, SharedKey>,
+    shared: SharedPoses,
     follows: EntityMap<Follow>,
-    serial: u64,
+    /// Where they are, and the meshes the ray-traced scene traces.
+    places: MeshPlaces,
     /// What this frame skins, and the palettes it does it from: uploaded
     /// together, so an instance's pose costs its matrices and no write of its
     /// own.
@@ -478,10 +597,9 @@ impl SkinCache {
             changes: Vec::new(),
             posed_last: Vec::new(),
             known: EntityMap::default(),
-            shared: HashMap::default(),
-            serials: HashMap::default(),
+            shared: SharedPoses::default(),
             follows: EntityMap::default(),
-            serial: 0,
+            places: MeshPlaces::default(),
             jobs: Vec::new(),
             joints: Vec::new(),
             pass,
@@ -562,7 +680,7 @@ impl SkinCache {
     /// `entity`'s range, if the cache holds it.
     pub fn instance(&self, entity: Entity) -> Option<SkinnedInstance> {
         if let Some(follow) = self.follows.get(&entity) {
-            return self.shared.get(&follow.traced).map(Shared::instance);
+            return self.shared.get(follow.traced).map(Shared::instance);
         }
         self.entries.get(&entity).map(|e| SkinnedInstance {
             cache_vertex: e.cache,
@@ -575,8 +693,18 @@ impl SkinCache {
 
     /// Where the shared pose numbered `serial` is; `None` once it was let go.
     pub fn shared_pose(&self, serial: u64) -> Option<SkinnedInstance> {
-        let key = self.serials.get(&serial)?;
-        self.shared.get(key).map(Shared::instance)
+        let at = self.shared.by_serial.get(&serial)?;
+        self.shared.get(*at).map(Shared::instance)
+    }
+
+    /// Where the renderer's meshes are, as of the last [`Self::update`]: the
+    /// ray-traced scene holds there what it traces.
+    pub(crate) fn places(&self) -> &MeshPlaces {
+        &self.places
+    }
+
+    pub(crate) fn places_mut(&mut self) -> &mut MeshPlaces {
+        &mut self.places
     }
 
     /// The ranges the cache holds: an instance's own, and shared poses.
@@ -613,6 +741,7 @@ impl SkinCache {
         };
         let store = mirror.store();
         self.read_reach();
+        self.places.update(world);
         let mut dirty = Vec::new();
         let complete = match self.cursor.as_mut() {
             Some(cursor) => {
@@ -626,7 +755,9 @@ impl SkinCache {
             for change in &changes {
                 match change.kind {
                     ComponentChangeKind::Removed => {
-                        self.known.remove(&change.entity);
+                        if self.known.remove(&change.entity).is_some() {
+                            self.places.let_go(change.entity);
+                        }
                         self.poses.remove(change.entity);
                         if self.free(change.entity) | self.unfollow(change.entity) {
                             out.moved.push(change.entity);
@@ -658,14 +789,30 @@ impl SkinCache {
                 self.unfollow(entity);
                 out.moved.push(entity);
             }
-            self.known.retain(|entity, _| alive.contains(entity));
+            let places = &mut self.places;
+            self.known.retain(|entity, _| {
+                let keep = alive.contains(entity);
+                if !keep {
+                    places.let_go(*entity);
+                }
+                keep
+            });
             self.poses.retain(|entity| alive.contains(&entity));
             dirty.extend(alive);
         }
         for entity in &dirty {
+            if !self.known.contains_key(entity) {
+                self.places.hold(world, *entity);
+            }
             let known = self.known.or_default(*entity);
+            known.changed = true;
             known.pending = true;
             known.idle = false;
+        }
+        for (entity, ShownShared(pose)) in world.query::<&ShownShared>() {
+            if let Some(known) = self.known.get_mut(&entity) {
+                (known.shown, known.shown_in) = (pose.id(), self.frame);
+            }
         }
         // Which instances the frame wants: every one it knows, a sphere test
         // each (a skinned instance costs its animation's CPU a frame anyway).
@@ -680,29 +827,36 @@ impl SkinCache {
         let mut ended = Vec::new();
         let mut clustered = Vec::new();
         // Where each is and how large, on every core: a crowd is thousands.
-        let looks: Vec<Look<'_>> = (self.known.keys())
-            .par_iter()
-            .map(|entity| look(world, view, *entity))
-            .collect();
-        for ((entity, known), look) in self.known.iter_mut().zip(looks) {
-            let seen = look.seen;
-            listed += look.sections;
+        let (sight, places) = (view.map(Sight::of), &self.places);
+        let now = crate::components::now();
+        (self.known.par_iter_mut().with_min_len(LOOKED_TOGETHER))
+            .for_each(|(entity, known)| known.look(world, places, sight.as_ref(), *entity, now));
+        let mut levels_due = Vec::new();
+        for (entity, known) in self.known.iter_mut() {
+            let seen = known.seen;
+            if sight.is_some() {
+                listed += known.sections;
+            }
+            if std::mem::take(&mut known.level_due) {
+                levels_due.push(*entity);
+            }
             let casts = !seen && self.reached.contains(&entity.index());
             out_of_view += u32::from(!seen && !known.idle);
-            if seen && look.clusters && self.clusters {
-                let shared = look.shown;
+            // Without a mesh there is nothing to pose.
+            let shares = known.mesh && known.shown_in == self.frame;
+            if seen && known.clusters && self.clusters {
+                let shown = || Some(&world.get::<ShownShared>(*entity)?.0);
                 clustered.push(Wanted {
                     entity: *entity,
-                    shared,
+                    shared: shares.then(shown).flatten(),
                 });
             }
-            if let Some(shown) = look.shown {
+            if shares {
                 if seen || casts {
                     sharing.push(Sharing {
                         entity: *entity,
                         seen,
-                        geometry: look.geometry,
-                        pose: shown,
+                        key: (known.geometry, known.shown),
                     });
                 }
                 // One of its own again starts where it is.
@@ -743,7 +897,12 @@ impl SkinCache {
                 }
             }
         }
-        for entity in evict.into_iter().chain(sharing.iter().map(|s| s.entity)) {
+        crate::components::ask_for_levels(world, levels_due);
+        // Who shows a shared pose gives back the range of its own.
+        let shares = sharing.iter().map(|s| s.entity);
+        let own = shares.filter(|entity| self.entries.contains_key(entity));
+        evict.extend(own);
+        for entity in evict {
             if self.free(entity) {
                 out.moved.push(entity);
             }
@@ -1063,7 +1222,7 @@ impl SkinCache {
             mapped_at_creation: false,
         });
         let own = self.entries.values_mut().map(|e| (&mut e.cache, e.count));
-        let shared = self.shared.values_mut().map(|s| (&mut s.cache, s.count));
+        let shared = self.shared.iter_mut().map(|s| (&mut s.cache, s.count));
         let mut held: Vec<(&mut u32, u32)> = own.chain(shared).collect();
         held.sort_unstable_by_key(|(cache, _)| **cache);
         let mut at = 0u32;
@@ -1100,7 +1259,7 @@ impl SkinCache {
             out.moved.push(*entity);
         }
         for (entity, follow) in self.follows.iter() {
-            if let Some(shared) = self.shared.get(&follow.key) {
+            if let Some(shared) = self.shared.get(follow.shown) {
                 rows.push((entity.index(), shared.row()));
             }
             out.moved.push(*entity);
@@ -1146,60 +1305,61 @@ impl SkinCache {
         &mut self,
         world: &World,
         store: &SceneGpuStore,
-        sharing: &[Sharing<'_>],
+        sharing: &[Sharing],
         victims: &mut Victims,
         moved: &mut Vec<Entity>,
         encoder: &mut wgpu::CommandEncoder,
     ) {
         // Rays see a crowd's poses change in turn: each change is a mesh of
         // theirs to look at again.
-        let turns = (sharing.len() as u64).div_ceil(TRACED_CHANGES);
-        for &Sharing {
-            entity,
-            seen,
-            geometry,
-            pose,
-        } in sharing
-        {
-            let key = (geometry, pose.id());
-            if !self.shared.contains_key(&key) {
-                let Some(mesh) = world.get::<SkeletalMeshComponent>(entity) else {
-                    continue;
-                };
-                let claim = Claim {
-                    seen,
-                    victims,
-                    moved,
-                };
-                if !self.skin_shared(world, store, entity, mesh, pose, claim, encoder) {
-                    // It shows the one before for as long as that is held.
-                    if let Some(before) = self.follows.get(&entity)
-                        && let Some(shared) = self.shared.get_mut(&before.key)
-                    {
-                        shared.used = self.frame;
-                    }
-                    continue;
+        let turns = (sharing.len() as u64).div_ceil(TRACED_CHANGES).max(1);
+        for &Sharing { entity, seen, key } in sharing {
+            let follow = self.follows.get(&entity).copied();
+            let held = follow.filter(|f| f.key == key && self.shared.get(f.shown).is_some());
+            let at = match held {
+                Some(follow) => follow.shown,
+                None => {
+                    let claim = Claim {
+                        seen,
+                        victims,
+                        moved,
+                    };
+                    let found = self.shared.by_key.get(&key).copied();
+                    let made = || self.skin_shared(world, store, entity, key, claim, encoder);
+                    let Some(at) = found.or_else(made) else {
+                        // It shows the one before for as long as that is held.
+                        if let Some(shared) = follow.and_then(|f| self.shared.get_mut(f.shown)) {
+                            shared.used = self.frame;
+                        }
+                        continue;
+                    };
+                    at
                 }
-            }
-            let shared = self.shared.get_mut(&key).expect("held or made above");
+            };
+            let shared = self.shared.get_mut(at).expect("held or made above");
             shared.used = self.frame;
             let row = shared.row();
-            let turn = (self.frame + u64::from(entity.index())).is_multiple_of(turns.max(1));
-            let (changed, traced) = match self.follows.get(&entity) {
-                None => (true, None),
-                Some(f) => (f.key != key, Some(f.traced)),
+            let turn = (self.frame + u64::from(entity.index())).is_multiple_of(turns);
+            // Rays keep to the one before until it is this one's turn.
+            let kept = follow.filter(|f| f.traced != at && !turn).and_then(|f| {
+                let before = self.shared.get_mut(f.traced)?;
+                (before.key.0 == key.0).then(|| {
+                    before.used = self.frame;
+                    f.traced
+                })
+            });
+            let next = Follow {
+                key,
+                shown: at,
+                traced: kept.unwrap_or(at),
             };
-            let kept = traced.filter(|t| !turn && t.0 == key.0 && self.shared.contains_key(t));
-            let traced_now = kept.unwrap_or(key);
-            if let Some(shared) = self.shared.get_mut(&traced_now) {
-                shared.used = self.frame;
-            }
-            if traced != Some(traced_now) {
+            let retraced = follow.is_none_or(|f| f.traced != next.traced);
+            let changed = follow.is_none_or(|f| f.shown != at);
+            if retraced {
                 moved.push(entity);
             }
-            if changed || traced != Some(traced_now) {
-                let traced = traced_now;
-                self.follows.insert(entity, Follow { key, traced });
+            if changed || retraced {
+                self.follows.insert(entity, next);
             }
             if changed {
                 self.write_row(entity.index(), row);
@@ -1213,24 +1373,20 @@ impl SkinCache {
     /// rest pose until it is seen again.
     fn drop_shared(&mut self, frames: u64) -> bool {
         let (frame, ranges, used) = (self.frame, &mut self.ranges, &mut self.used);
-        let serials = &mut self.serials;
-        let before = self.shared.len();
-        self.shared.retain(|_, shared| {
-            let keep = shared.used + frames >= frame;
-            if !keep {
+        let dropped = self.shared.retain(
+            |shared| shared.used + frames >= frame,
+            |shared| {
                 ranges.give(shared.cache, shared.count);
                 *used -= shared.count;
-                serials.remove(&shared.serial);
-            }
-            keep
-        });
-        if self.shared.len() == before {
+            },
+        );
+        if !dropped {
             return false;
         }
         let gone: Vec<Entity> = self
             .follows
             .iter()
-            .filter(|(_, follow)| !self.shared.contains_key(&follow.key))
+            .filter(|(_, follow)| self.shared.get(follow.shown).is_none())
             .map(|(entity, _)| *entity)
             .collect();
         for entity in gone {
@@ -1239,49 +1395,35 @@ impl SkinCache {
         true
     }
 
-    /// Skin `pose` on `mesh`, for every instance that shows it. False while
-    /// the mesh is not mirrored yet, or there is no room.
+    /// Skin the pose `entity` shows on its mesh, for every instance that shows
+    /// it (`key`). `None` while the mesh is not mirrored yet, or there is no
+    /// room.
     #[allow(clippy::too_many_arguments)] // The frame's state, passed down once.
     fn skin_shared(
         &mut self,
         world: &World,
         store: &SceneGpuStore,
         entity: Entity,
-        mesh: &SkeletalMeshComponent,
-        pose: &Arc<SharedPose>,
+        key: SharedKey,
         claim: Claim<'_>,
         encoder: &mut wgpu::CommandEncoder,
-    ) -> bool {
+    ) -> Option<SharedAt> {
+        let mesh = world.get::<SkeletalMeshComponent>(entity)?;
+        let ShownShared(pose) = world.get::<ShownShared>(entity)?;
         let row = entity.index();
         let (Some(vertices), Some(skin)) = (
             SkeletalMeshComponent::vertices_gpu_handle(store, row),
             SkeletalMeshComponent::skin_vertices_gpu_handle(store, row),
         ) else {
-            return false;
+            return None;
         };
         let count = mesh.vertices.len() as u32;
         if count == 0 || vertices.count != count || skin.count != count {
-            return false;
+            return None;
         }
-        let Some(palette) = shared_palette(world, mesh, pose) else {
-            return false;
-        };
-        let Some(cache) = self.claim(count, claim, encoder) else {
-            return false;
-        };
-        self.serial += 1;
-        let key = (mesh.geometry_key.0, pose.id());
-        self.serials.insert(self.serial, key);
-        self.shared.insert(
-            key,
-            Shared {
-                serial: self.serial,
-                cache,
-                count,
-                mesh_vertex: vertices.offset,
-                used: self.frame,
-            },
-        );
+        let palette = shared_palette(world, mesh, pose)?;
+        let cache = self.claim(count, claim, encoder)?;
+        let at = self.shared.insert(key, cache, count, vertices.offset);
         self.jobs.push(SkinJob {
             mesh_vertex: vertices.offset,
             skin_vertex: skin.offset,
@@ -1295,7 +1437,7 @@ impl SkinCache {
         self.joints.extend_from_slice(&palette.joints);
         self.updated += 1;
         self.vertices += u64::from(count);
-        true
+        Some(at)
     }
 
     /// A range of `count` vertices for an instance the camera frames or rays
@@ -1654,73 +1796,92 @@ impl SkinPass {
     }
 }
 
-/// What a frame wants of an instance.
-struct Look<'a> {
-    /// The camera frames it, or rays trace it. Its shadow is the shadow
-    /// cull's to say.
-    seen: bool,
-    /// The shared pose it shows.
-    shown: Option<&'a Arc<SharedPose>>,
-    /// Its mesh's sections, with a view.
-    sections: u32,
-    /// Its mesh's geometry.
-    geometry: u128,
-    /// It asks to be drawn as virtual geometry.
-    clusters: bool,
-}
-
 /// An instance that shows a shared pose.
-struct Sharing<'a> {
+struct Sharing {
     entity: Entity,
     /// The camera or rays see it.
     seen: bool,
-    geometry: u128,
-    pose: &'a Arc<SharedPose>,
+    key: SharedKey,
 }
 
-/// Look at `entity` through `view`, and tell its mesh how large it is there.
-fn look<'a>(world: &'a World, view: Option<&SkinView>, entity: Entity) -> Look<'a> {
-    let mesh = world.get::<SkeletalMeshComponent>(entity);
-    let mut look = Look {
-        seen: true,
-        // Without a mesh there is nothing to pose.
-        shown: mesh.and_then(|_| Some(&world.get::<ShownShared>(entity)?.0)),
-        sections: 0,
-        geometry: mesh.map_or(0, |mesh| mesh.geometry_key.0),
-        clusters: mesh.is_some_and(|mesh| mesh.clusters().is_some()),
-    };
-    if let Some(view) = view
-        && let Some(mesh) = mesh
-    {
-        let (center, radius) = bounds(world, entity, mesh);
-        let framed = view.frames(center, radius);
-        mesh.drawn_as(view.span(center, radius), framed);
-        look.sections = mesh.mesh_sections.len() as u32;
-        look.seen = framed || view.traces(center, radius);
+/// Instances a core looks at in one go: fewer are not worth waking another.
+const LOOKED_TOGETHER: usize = 256;
+/// How long, in milliseconds, a mesh is not told that it looks as large as
+/// before: less than its answer holds. Each a little longer than another, so
+/// that a crowd is not told all at once.
+const TOLD_EVERY: std::ops::Range<u32> = 40..72;
+/// A mesh is told at once when it looks this much larger or smaller.
+const LOOKS_OTHER: f32 = 0.05;
+
+impl Known {
+    /// Look at `entity`, which this is of, through `sight`, and tell its mesh
+    /// how large it is there.
+    fn look(
+        &mut self,
+        world: &World,
+        places: &MeshPlaces,
+        sight: Option<&Sight>,
+        entity: Entity,
+        now: u32,
+    ) {
+        let changed = std::mem::take(&mut self.changed);
+        if changed {
+            let mesh = world.get::<SkeletalMeshComponent>(entity);
+            self.mesh = mesh.is_some();
+            self.geometry = mesh.map_or(0, |mesh| mesh.geometry_key.0);
+            self.bounds_local = mesh.map_or([0.0; 4], |mesh| mesh.bounds_local);
+            self.sections = mesh.map_or(0, |mesh| mesh.mesh_sections.len() as u32);
+            self.clusters = mesh.is_some_and(|mesh| mesh.clusters().is_some());
+        }
+        let moved = places.moved_to(&entity);
+        if changed || moved.is_some() {
+            // It is as its mesh has it without an owner.
+            let matrix = moved.unwrap_or_else(|| places.matrix(&entity));
+            let matrix = matrix.unwrap_or(glam::DMat4::IDENTITY);
+            (self.center, self.radius) = world_sphere(matrix, self.bounds_local);
+        }
+        let Some(sight) = sight.filter(|_| self.mesh) else {
+            self.seen = true;
+            return;
+        };
+        let distance = self.center.distance(sight.view.eye);
+        let framed = sight.frames(self.center, self.radius);
+        self.seen = framed || sight.traces(distance, self.radius);
+        self.tell(
+            world,
+            entity,
+            changed,
+            sight.span(distance, self.radius),
+            framed,
+            now,
+        );
     }
-    look
-}
 
-/// The world bounding sphere of `mesh`, which `entity` shows: its local
-/// sphere through its owner's world matrix, or as it is without an owner.
-fn bounds(world: &World, entity: Entity, mesh: &SkeletalMeshComponent) -> (glam::DVec3, f64) {
-    let [x, y, z, r] = mesh.bounds_local.map(f64::from);
-    let matrix = world
-        .get::<pulsar_scene_model::attachments::ComponentOwner>(entity)
-        .and_then(|link| {
-            pulsar_scene_model::hierarchy_transform::world_matrix_of(world, link.entity())
-        })
-        .unwrap_or(glam::DMat4::IDENTITY);
-    let scale = matrix
-        .x_axis
-        .truncate()
-        .length()
-        .max(matrix.y_axis.truncate().length())
-        .max(matrix.z_axis.truncate().length());
-    (
-        matrix.transform_point3(glam::DVec3::new(x, y, z)),
-        r * scale,
-    )
+    /// Tell the mesh that it spans `span` of the view's height, or would were
+    /// it `framed`. That reads and writes its component, which is far from
+    /// everything else here: not every frame while it looks the same.
+    fn tell(
+        &mut self,
+        world: &World,
+        entity: Entity,
+        changed: bool,
+        span: f32,
+        framed: bool,
+        now: u32,
+    ) {
+        let span_told = if framed { span } else { -span };
+        let (before, at) = self.told;
+        let same = (span_told - before).abs() <= LOOKS_OTHER * before.abs()
+            && span_told.is_sign_negative() == before.is_sign_negative();
+        let every = TOLD_EVERY.start + entity.index() % TOLD_EVERY.len() as u32;
+        if !changed && same && now.wrapping_sub(at) < every {
+            return;
+        }
+        if let Some(mesh) = world.get::<SkeletalMeshComponent>(entity) {
+            self.told = (span_told, now);
+            self.level_due = mesh.drawn_as(span, framed);
+        }
+    }
 }
 
 /// What a range is claimed with when the cache is full.
@@ -1767,6 +1928,9 @@ impl helio_core::SceneDerivation for SkinCacheBuffers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::components::{ask_for_levels, choose_skinned_levels, mesh_of_levels};
+    use pulsar_scene_model::attachments::ComponentOwner;
+    use pulsar_scene_model::{Transform, TransformValue};
 
     /// Ranges are taken first fit and merge with their neighbours when given
     /// back.
@@ -1822,5 +1986,56 @@ mod tests {
             std::mem::size_of::<helio_mesh_api::SkinVertex>()
         );
         assert_eq!(helio_mesh_api::PackedVertex::STRIDE, 32);
+    }
+    /// A mesh hears of its size when that changed, and now and then while it
+    /// has not, and shows the level of detail for it.
+    #[test]
+    fn a_mesh_is_told_how_large_it_looks_when_that_changes() {
+        let mut world = World::new();
+        let (owner, entity) = (world.spawn(), world.spawn());
+        let mut mesh = mesh_of_levels(&[1.0, 0.5, 0.05]);
+        mesh.bounds_local = [0.0, 0.0, 0.0, 1.0];
+        world.insert(entity, ComponentOwner::new(owner, true));
+        world.insert(entity, mesh);
+        let sight = Sight::of(&SkinView {
+            eye: glam::DVec3::ZERO,
+            view_proj: glam::Mat4::perspective_rh(1.0, 1.0, 0.1, 1000.0),
+            rays: Default::default(),
+        });
+        let mut places = MeshPlaces::default();
+        places.update(&world);
+        places.hold(&world, entity);
+        let mut known = Known {
+            changed: true,
+            ..Default::default()
+        };
+        // Whether it was told, and the level it shows then.
+        let mut at = |metres: f64, now: u32| {
+            let value = TransformValue {
+                position: [0.0, 0.0, -metres],
+                ..Default::default()
+            };
+            world.insert(owner, Transform::new(value));
+            places.update(&world);
+            known.look(&world, &places, Some(&sight), entity, now);
+            assert!(known.seen);
+            if std::mem::take(&mut known.level_due) {
+                ask_for_levels(&world, vec![entity]);
+                choose_skinned_levels(&mut world);
+            }
+            let mesh = world.get::<SkeletalMeshComponent>(entity).unwrap();
+            mesh.seen_forgotten();
+            (known.told.1 == now, mesh.level())
+        };
+        assert_eq!(at(1.0, 1), (true, 0));
+        assert_eq!(at(10.0, 2), (true, 1));
+        assert_eq!(at(10.1, 3), (false, 1), "as large as before");
+        assert_eq!(
+            at(10.1, 3 + TOLD_EVERY.end),
+            (true, 1),
+            "its answer ran out"
+        );
+        assert_eq!(at(100.0, 4 + TOLD_EVERY.end), (true, 2));
+        assert_eq!(at(1.0, 5 + TOLD_EVERY.end), (true, 0));
     }
 }
