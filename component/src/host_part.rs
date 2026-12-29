@@ -26,6 +26,7 @@ use engine_backend::scene::SharedScene;
 use engine_backend::scene::lock::SceneLockExt as _;
 use engine_backend::subsystems::render::helio_renderer::RenderHostPart;
 use helio_core::SceneDerivation;
+use helio_pass_mesh_rays::RayTracingSettings;
 use pulsar_scenedb::gpu::GpuMirrorHandle;
 
 use crate::authored_lod::{AuthoredLodKeys, AuthoredLodSelection};
@@ -34,6 +35,7 @@ use crate::instanced_mesh_host::InstancedMeshHost;
 use crate::owned_geometry_host::OwnedGeometryHost;
 use crate::plant_objects_host::PlantObjectsHost;
 use crate::ray_scene::WorldRayScene;
+use crate::skin_cache::SkinView;
 use crate::vg_settings::{VirtualGeometryMode, VirtualGeometrySettings};
 use crate::virtual_geometry_host::VirtualGeometryHost;
 
@@ -270,6 +272,22 @@ pub fn virtual_geometry_runtime_settings(
     }
 }
 
+fn ray_settings() -> RayTracingSettings {
+    use engine_backend::subsystems::render::helio_renderer::project_settings;
+    RayTracingSettings::from_settings(&project_settings::resolved(
+        &helio_pass_mesh_rays::RAY_TRACING,
+    ))
+}
+
+/// Skinned meshes are skinned only where the frame draws or traces them.
+fn skin_view(camera: Option<&helio::Camera>, rays: RayTracingSettings) -> Option<SkinView> {
+    camera.map(|camera| SkinView {
+        eye: camera.eye,
+        view_proj: camera.view_proj_in(camera.eye),
+        rays,
+    })
+}
+
 impl RenderHostPart for MeshesHostPart {
     fn configure(&mut self, config: helio::RendererConfig) -> helio::RendererConfig {
         self.render_scale = config.render_scale;
@@ -437,6 +455,22 @@ impl RenderHostPart for MeshesHostPart {
         }
     }
 
+    /// With a crowd: the scene's flush sends where they are meanwhile.
+    fn looks(&self) -> bool {
+        let skins = self.skin_cache.as_ref();
+        skins.is_some_and(|skins| skins.holds_crowd())
+    }
+
+    /// Where the skinned meshes are and which of them the frame wants.
+    fn look(&mut self, world: &pulsar_scenedb::World, camera: Option<&helio::Camera>) {
+        profiling::profile_scope!("skin_cache.look");
+        let clusters = self.virtual_geometry.draws();
+        if let Some(skins) = &mut self.skin_cache {
+            skins.set_clusters(clusters);
+            skins.look(world, skin_view(camera, ray_settings()).as_ref());
+        }
+    }
+
     /// The skin cache's pass for the posed skinned meshes, then the meshes'
     /// ray-traced scene (`crate::ray_scene`, on a device with hardware ray
     /// queries: what every ray stream's mesh tracer reads), refit from it.
@@ -480,22 +514,14 @@ impl RenderHostPart for MeshesHostPart {
             profiling::profile_scope!("meshes publish: scene read lock");
             scene.read_traced()
         };
-        let settings = {
-            use engine_backend::subsystems::render::helio_renderer::project_settings;
-            helio_pass_mesh_rays::RayTracingSettings::from_settings(&project_settings::resolved(
-                &helio_pass_mesh_rays::RAY_TRACING,
-            ))
-        };
-        // Skinned only where the frame draws or traces them.
-        let view = camera.map(|camera| crate::skin_cache::SkinView {
-            eye: camera.eye,
-            view_proj: camera.view_proj_in(camera.eye),
-            rays: settings,
-        });
+        let settings = ray_settings();
         let skin_frame = {
             profiling::profile_scope!("skin_cache.update");
-            skins.set_clusters(self.virtual_geometry.draws());
-            skins.update(&scene.world, view.as_ref(), &queue, &mut encoder)
+            if !skins.has_looked() {
+                skins.set_clusters(self.virtual_geometry.draws());
+                skins.look(&scene.world, skin_view(camera, settings).as_ref());
+            }
+            skins.skin(&scene.world, &queue, &mut encoder)
         };
         let mut ray_time = std::time::Duration::ZERO;
         if let Some(mut rays) = self.ray_scene.get() {

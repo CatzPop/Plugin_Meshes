@@ -149,6 +149,7 @@ use pulsar_scene_model::attachments::ComponentOwner;
 use pulsar_scene_model::{SpaceSlot, Visibility};
 use pulsar_scenedb::gpu::{GpuMirrorHandle, SceneGpuStore, VarLenHandle};
 use pulsar_scenedb::{ChangeCursor, ChangeRead, ComponentChange, Entity, World};
+use rayon::prelude::*;
 // A crowd looks its entities up by the ten thousand a frame, and nobody
 // outside chooses the keys.
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -239,8 +240,9 @@ const LATE: Duration = Duration::from_secs(2);
 /// Frames between two counts of what is traced, for the log line.
 const STATS_EVERY: u32 = 64;
 
-/// Moved meshes a core places in one go: fewer are not worth waking another.
-const PLACED_TOGETHER: usize = 128;
+/// Meshes a core places, or has follow their poses, in one go: fewer are not
+/// worth waking another.
+const TOGETHER: usize = 128;
 /// Frames between two looks for BLASes of shared poses nobody shows.
 const POSED_SWEEP: u32 = 64;
 
@@ -507,6 +509,7 @@ struct Entry {
 /// traced sections, to be traced in the next.
 struct PoseStep {
     before: BlasKey,
+    pose: u64,
     /// The next one's BLAS, its number and its state.
     key: BlasKey,
     id: u64,
@@ -516,13 +519,64 @@ struct PoseStep {
     near: u32,
 }
 
-impl PoseStep {
-    fn sections(&self) -> Option<&Segments> {
-        match &self.key {
-            BlasKey::Posed { sections, .. } => Some(sections),
-            _ => None,
+/// Some of those who follow their shared poses ([`WorldRayScene::follow_poses`]),
+/// as one core finds them.
+#[derive(Default)]
+struct Followers {
+    /// Each one's first vertex in the skin cache, and which of `steps` it takes
+    /// if its pose is another.
+    who: Vec<(Entity, (u32, Option<u32>))>,
+    /// The key each step starts from, the pose it goes to and the triangles.
+    steps: Vec<(BlasKey, u64, (Source, u64))>,
+    /// Those of whom more changed than the pose.
+    others: Vec<Entity>,
+}
+
+impl Followers {
+    /// Add `entity`, which `entry` is of; `None` when it is to be evaluated.
+    fn add(
+        &mut self,
+        entry: Option<&Entry>,
+        skin: Option<SkinnedInstance>,
+        entity: Entity,
+    ) -> Option<()> {
+        let traced = entry?.state.as_ref().ok()?;
+        let BlasKey::Posed { pose: before, .. } = &traced.key else {
+            return None;
+        };
+        let skin = skin?;
+        let pose = skin.shared?;
+        if traced.rows.first().map(|row| row.base_vertex) != Some(skin.mesh_vertex) {
+            return None;
         }
+        let step = (pose != *before).then(|| {
+            let known =
+                (self.steps.iter()).position(|(from, to, _)| *to == pose && *from == traced.key);
+            known.unwrap_or_else(|| {
+                self.steps
+                    .push((traced.key.clone(), pose, traced.source_hint));
+                self.steps.len() - 1
+            }) as u32
+        });
+        self.who.push((entity, (skin.cache_vertex, step)));
+        Some(())
     }
+}
+
+/// What came of one who follows its shared pose.
+enum Followed {
+    /// It is traced in it: its TLAS instance and rows, if it has any, read from
+    /// `vertex` of the skin cache now.
+    Traced {
+        step: Option<u32>,
+        near: bool,
+        rows: Option<(usize, u32, usize)>,
+        vertex: u32,
+    },
+    /// The pose is not built yet.
+    Waits(u32),
+    /// It is to be evaluated.
+    Not,
 }
 
 /// The shared pose a character shows and is not traced in yet.
@@ -867,7 +921,7 @@ impl WorldRayScene {
         let mut dirty: HashSet<Entity> = waited.keys().copied().collect();
         {
             profiling::profile_scope!("ray_scene: read changes");
-            self.read_changes(world, skins.places(), &mut dirty);
+            self.read_changes(world, store, skins.places(), &mut dirty);
         }
         dirty.extend(self.waiting.drain());
         let far = (settings.culling_radius * CULLING_RETEST).max(1.0);
@@ -899,7 +953,7 @@ impl WorldRayScene {
             profiling::profile_scope!("ray_scene: follow poses");
             let moved = skin_frame.moved.iter().copied();
             let followed: Vec<Entity> = moved.filter(|entity| !dirty.contains(entity)).collect();
-            self.follow_poses(store, skins, followed, |entity| {
+            self.follow_poses(skins, &followed, |entity| {
                 dirty.insert(entity);
             });
         }
@@ -1353,7 +1407,13 @@ impl WorldRayScene {
 
     /// The journals' changes since last frame, as meshes to re-evaluate
     /// (`dirty`) and to re-place (`moved`); everything after an overflow.
-    fn read_changes(&mut self, world: &World, places: &MeshPlaces, dirty: &mut HashSet<Entity>) {
+    fn read_changes(
+        &mut self,
+        world: &World,
+        store: &SceneGpuStore,
+        places: &MeshPlaces,
+        dirty: &mut HashSet<Entity>,
+    ) {
         // Traced skinned meshes written without a new mesh: their pose may
         // have moved their bounds.
         let mut posed = Vec::new();
@@ -1384,20 +1444,24 @@ impl WorldRayScene {
                 if complete {
                     dirty.extend(own.into_iter().flatten());
                     for entity in skeletal {
-                        // A pose alone changes only the bounds: a new mesh, one
-                        // drawn as clusters or no more, or one not traced yet
-                        // re-evaluates.
-                        let geometry = world
-                            .get::<SkeletalMeshComponent>(entity)
-                            .map(|mesh| (mesh.geometry_key.0, mesh.clusters().is_some()));
+                        // A pose alone changes only the bounds: a new mesh or
+                        // the same one uploaded elsewhere, one drawn as clusters
+                        // or no more, or one not traced yet re-evaluates.
+                        let geometry = world.get::<SkeletalMeshComponent>(entity).map(|mesh| {
+                            let row = entity.index();
+                            let indices = SkeletalMeshComponent::indices_gpu_handle(store, row);
+                            let first = indices.map(|indices| indices.offset);
+                            (mesh.geometry_key.0, first, mesh.clusters().is_some())
+                        });
                         let traced = match self.entries.get(&entity).map(|e| &e.state) {
                             Some(Ok(Traced {
                                 key:
                                     BlasKey::Skinned { geometry: g, .. }
                                     | BlasKey::Posed { geometry: g, .. },
+                                source_hint: (Source::Skinned { first_index }, _),
                                 rows,
                                 ..
-                            })) => Some((*g, is_cut(rows))),
+                            })) => Some((*g, Some(*first_index), is_cut(rows))),
                             _ => None,
                         };
                         if geometry.is_none() || traced != geometry {
@@ -1661,24 +1725,125 @@ impl WorldRayScene {
     /// changes: its rows stay where they are, and so does it in the TLAS. Those
     /// of whom more changed go to `others`, to be evaluated.
     ///
-    /// A crowd does this by the thousand in a frame, most of them together: what
-    /// a step from one pose to the next takes is looked up once for all who take
-    /// it ([`PoseStep`]).
-    fn follow_poses(
-        &mut self,
-        store: &SceneGpuStore,
-        skins: &SkinCache,
-        who: impl IntoIterator<Item = Entity>,
-        mut others: impl FnMut(Entity),
-    ) {
-        let mut steps: HashMap<(u64, u64), Vec<PoseStep>> = HashMap::default();
-        for entity in who {
-            let followed = self.follow_pose(store, skins, entity, &mut steps);
-            if followed.is_none() {
-                others(entity);
+    /// A crowd does this by the thousand in a frame, most of them together: they
+    /// are read and written on every core, and what a step from one pose to the
+    /// next takes is looked up once for all who take it ([`PoseStep`]).
+    fn follow_poses(&mut self, skins: &SkinCache, who: &[Entity], mut others: impl FnMut(Entity)) {
+        let (entries, waits) = (&self.entries, &self.pose_waits);
+        let find = |who: &[Entity]| {
+            let mut found = Followers::default();
+            for &entity in who {
+                let whole = waits.get(&entity).is_some_and(|wait| wait.whole);
+                let entry = entries.get(&entity).filter(|_| !whole);
+                let skin = skins.instance(entity);
+                if found.add(entry, skin, entity).is_none() {
+                    found.others.push(entity);
+                }
+            }
+            found
+        };
+        let found: Vec<Followers> = if who.len() <= TOGETHER {
+            vec![find(who)]
+        } else {
+            who.par_chunks(TOGETHER).map(find).collect()
+        };
+
+        let mut steps: Vec<PoseStep> = Vec::new();
+        let mut known: HashMap<(BlasKey, u64), u32> = HashMap::default();
+        let mut follows = Vec::with_capacity(who.len());
+        for found in found {
+            found.others.into_iter().for_each(&mut others);
+            let at: Vec<u32> = (found.steps.into_iter())
+                .map(|(before, pose, source)| {
+                    *known
+                        .entry((before, pose))
+                        .or_insert_with_key(|(before, _)| {
+                            let key = before.in_pose(pose);
+                            steps.push(PoseStep {
+                                pose,
+                                state: self.want_posed(&key, source),
+                                id: self.blases[&key].id,
+                                before: before.clone(),
+                                key,
+                                users: 0,
+                                near: 0,
+                            });
+                            steps.len() as u32 - 1
+                        })
+                })
+                .collect();
+            follows.extend((found.who.into_iter()).map(|(entity, (vertex, step))| {
+                (entity, (vertex, step.map(|step| at[step as usize])))
+            }));
+        }
+
+        let followed = self
+            .entries
+            .par_each(follows, TOGETHER, |entity, entry, (vertex, step)| {
+                let Ok(traced) = &mut entry.state else {
+                    return (*entity, Followed::Not);
+                };
+                if let Some(at) = step {
+                    let step = &steps[at as usize];
+                    match step.state {
+                        BlasState::Queued if traced.slot.is_some() => {
+                            return (*entity, Followed::Waits(at));
+                        }
+                        BlasState::Built | BlasState::Queued => {}
+                        BlasState::Dropped | BlasState::Failed => {
+                            return (*entity, Followed::Not);
+                        }
+                    }
+                    // Not the step's key: a crowd's would all count the users of
+                    // one list of sections.
+                    if let BlasKey::Posed { pose, .. } = &mut traced.key {
+                        *pose = step.pose;
+                    }
+                }
+                for row in &mut traced.rows {
+                    row.skinned_vertex = vertex;
+                }
+                let rows = (traced.slot).map(|slot| (slot, traced.first_row, traced.rows.len()));
+                let near = traced.near;
+                let traced = Followed::Traced {
+                    step,
+                    near,
+                    rows,
+                    vertex,
+                };
+                (*entity, traced)
+            });
+        for (entity, followed) in followed.into_iter().flatten() {
+            match followed {
+                Followed::Traced {
+                    step,
+                    near,
+                    rows,
+                    vertex,
+                } => {
+                    let step = step.map(|step| &mut steps[step as usize]);
+                    if let Some((slot, first, count)) = rows {
+                        if let Some(step) = &step {
+                            self.instances[slot].geometry_id = step.id;
+                        }
+                        self.table.repose(first, count, vertex);
+                        self.table_dirty = true;
+                    }
+                    if let Some(step) = step {
+                        step.users += 1;
+                        step.near += u32::from(near);
+                    }
+                    self.pose_waits.remove(&entity);
+                }
+                Followed::Waits(step) => {
+                    let key = steps[step as usize].key.clone();
+                    self.pose_waits
+                        .insert(entity, PoseWait { key, whole: false });
+                }
+                Followed::Not => others(entity),
             }
         }
-        for step in steps.into_values().flatten() {
+        for step in steps {
             // The one before stays for whoever shows it next (`sweep_posed`).
             if let Some(blas) = self.blases.get_mut(&step.before) {
                 blas.users -= step.users;
@@ -1689,91 +1854,6 @@ impl WorldRayScene {
                 blas.near += step.near;
             }
         }
-    }
-
-    /// One of [`Self::follow_poses`]; `None` when it is to be evaluated.
-    fn follow_pose(
-        &mut self,
-        store: &SceneGpuStore,
-        skins: &SkinCache,
-        entity: Entity,
-        steps: &mut HashMap<(u64, u64), Vec<PoseStep>>,
-    ) -> Option<()> {
-        if self.pose_waits.get(&entity).is_some_and(|wait| wait.whole) {
-            return None;
-        }
-        let traced = self.entries.get(&entity)?.state.as_ref().ok()?;
-        let BlasKey::Posed {
-            pose: before,
-            sections,
-            ..
-        } = &traced.key
-        else {
-            return None;
-        };
-        let skin = skins.instance(entity)?;
-        let pose = skin.shared?;
-        let indices = SkeletalMeshComponent::indices_gpu_handle(store, entity.index())?;
-        if traced.rows.first().map(|row| row.base_vertex) != Some(skin.mesh_vertex)
-            || !matches!(traced.source_hint.0, Source::Skinned { first_index } if first_index == indices.offset)
-        {
-            return None;
-        }
-        let mut next = None;
-        if pose != *before {
-            let steps = steps.entry((*before, pose)).or_default();
-            let at = steps
-                .iter()
-                .position(|step| step.sections() == Some(sections));
-            let at = match at {
-                Some(at) => at,
-                None => {
-                    let (before, hint) = (traced.key.clone(), traced.source_hint);
-                    let key = before.in_pose(pose);
-                    let state = self.want_posed(&key, hint);
-                    steps.push(PoseStep {
-                        id: self.blases[&key].id,
-                        before,
-                        key,
-                        state,
-                        users: 0,
-                        near: 0,
-                    });
-                    steps.len() - 1
-                }
-            };
-            next = Some(&mut steps[at]);
-        }
-        let traced = self.entries.get_mut(&entity)?.state.as_mut().ok()?;
-        if let Some(step) = next {
-            match step.state {
-                BlasState::Built => {}
-                BlasState::Queued if traced.slot.is_none() => {}
-                BlasState::Queued => {
-                    let key = step.key.clone();
-                    self.pose_waits
-                        .insert(entity, PoseWait { key, whole: false });
-                    return Some(());
-                }
-                BlasState::Dropped | BlasState::Failed => return None,
-            }
-            step.users += 1;
-            step.near += u32::from(traced.near);
-            if let Some(slot) = traced.slot {
-                self.instances[slot].geometry_id = step.id;
-            }
-            traced.key = step.key.clone();
-        }
-        self.pose_waits.remove(&entity);
-        for row in &mut traced.rows {
-            row.skinned_vertex = skin.cache_vertex;
-        }
-        if traced.slot.is_some() {
-            let (first, count) = (traced.first_row, traced.rows.len());
-            self.table.repose(first, count, skin.cache_vertex);
-            self.table_dirty = true;
-        }
-        Some(())
     }
 
     /// Characters traced in an earlier pose than they show, and how far the
@@ -1810,8 +1890,9 @@ impl WorldRayScene {
             self.evaluate(world, mirror, store, skins, *entity);
         }
         let ready = ready.into_iter().filter(|(_, whole)| !whole);
+        let ready: Vec<Entity> = ready.map(|(entity, _)| entity).collect();
         let mut others = Vec::new();
-        self.follow_poses(store, skins, ready.map(|(entity, _)| entity), |entity| {
+        self.follow_poses(skins, &ready, |entity| {
             others.push(entity);
         });
         for entity in others {
@@ -2471,7 +2552,7 @@ impl WorldRayScene {
     /// (a crowd is thousands), then what they share in turn.
     fn place(&mut self, places: &MeshPlaces) {
         let (settings, eye, origin) = (&self.settings, self.eye, self.origin);
-        let place = |entity: &Entity, entry: &mut Entry| {
+        let place = |entity: &Entity, entry: &mut Entry, ()| {
             let traced = entry.state.as_mut().ok()?;
             let matrix = places.matrix(entity)?;
             traced.world = matrix;
@@ -2489,9 +2570,8 @@ impl WorldRayScene {
                 changes_sides,
             })
         };
-        let placed = self
-            .entries
-            .par_each(places.moved(), PLACED_TOGETHER, place);
+        let moved = places.moved().iter().map(|entity| (*entity, ()));
+        let placed = self.entries.par_each(moved, TOGETHER, place);
         for placed in placed.into_iter().flatten().flatten() {
             if let Some(slot) = placed.slot {
                 self.instances[slot].transform = placed.transform;
